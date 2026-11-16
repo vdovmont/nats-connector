@@ -32,23 +32,29 @@ enum class Status : int {
 };
 std::string ToString(Status s);
 
+inline constexpr std::int64_t kUnsetEpochTime = 0;
+
 struct QueueEntry {
     int queue_number = 0;
     std::string task_id;
     nlohmann::json payload = nlohmann::json::object();
-    std::int64_t created_epoch_ms = 0;
-    std::int64_t updated_epoch_ms = 0;
+    std::int64_t created_epoch_ms = kUnsetEpochTime;
+    std::int64_t last_interaction_epoch_ms = kUnsetEpochTime;
+    std::int64_t assigned_epoch_ms = kUnsetEpochTime;
+    std::int64_t left_queue_epoch_ms = kUnsetEpochTime;
     std::string instance_id;
     std::string state = "pending";
+    nlohmann::json cached_state = nlohmann::json::object();
+    bool final_state_collected = false;
 };
 
 struct InstanceInfo {
     std::string instance_id;
     std::string state = "unavailable";
     std::string current_task_id;
-    std::int64_t started_at = 0;
-    std::int64_t last_heartbeat_epoch_ms = 0;
-    std::int64_t unavailable_since_epoch_ms = 0;
+    std::int64_t started_at = kUnsetEpochTime;
+    std::int64_t last_heartbeat_epoch_ms = kUnsetEpochTime;
+    std::int64_t unavailable_since_epoch_ms = kUnsetEpochTime;
     std::string version;
     std::string commit;
 };
@@ -56,7 +62,7 @@ struct InstanceInfo {
 struct LogEntry {
     std::string instance_id;
     std::string name;
-    std::int64_t modified_time = 0;
+    std::int64_t modified_time = kUnsetEpochTime;
 };
 
 class FileRequestHandler : public Poco::Net::HTTPRequestHandler {
@@ -94,6 +100,7 @@ class FileRequestHandler : public Poco::Net::HTTPRequestHandler {
     static void MarkUnavailableInstancesLocked();
     static std::optional<std::string> FindIdleInstanceLocked();
     static void DispatchPendingLocked(NatsManager& nats_manager);
+    static void PollTaskStates(NatsManager& nats_manager);
 
     static void OnRegisterRequest(NatsManager& nats_manager, const nlohmann::json& message);
     static void OnHeartbeat(NatsManager& nats_manager, const nlohmann::json& message);
@@ -104,7 +111,8 @@ class FileRequestHandler : public Poco::Net::HTTPRequestHandler {
                                           const std::string& instance_id,
                                           const std::string& subject_suffix,
                                           nlohmann::json payload,
-                                          const std::string& request_name);
+                                          const std::string& request_name,
+                                          std::function<bool()> cancel_requested = {});
 
     static std::string GetQueryParam(const std::string& uri, const std::string& key);
     static int ParseQueryNumber(const std::string& uri);
@@ -127,6 +135,7 @@ class FileRequestHandler : public Poco::Net::HTTPRequestHandler {
     static bool queue_state_loaded_;
     static bool assignment_grace_dispatch_scheduled_;
     static bool health_monitor_scheduled_;
+    static bool state_poll_scheduled_;
     static const std::string kQueueStateFilePath;
     static const std::chrono::system_clock::time_point application_start_time_;
     static std::chrono::steady_clock::time_point assignment_enabled_at_;

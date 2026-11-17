@@ -432,11 +432,24 @@ std::optional<std::string> FileRequestHandler::FindIdleInstanceLocked() {
 
 void FileRequestHandler::DispatchPendingLocked(NatsManager& nats_manager) {
     CleanupExpiredQueueEntriesLocked();
-    bool changed = false;
-    for (auto& [_, entry] : queue_entries_) {
-        if (entry.state != "pending" || !entry.instance_id.empty()) {
-            continue;
+    std::vector<int> pending_numbers;
+    for (const auto& [number, entry] : queue_entries_) {
+        if (entry.state == "pending" && entry.instance_id.empty()) {
+            pending_numbers.push_back(number);
         }
+    }
+    std::sort(pending_numbers.begin(), pending_numbers.end(), [](int lhs, int rhs) {
+        const QueueEntry& left = queue_entries_.at(lhs);
+        const QueueEntry& right = queue_entries_.at(rhs);
+        if (left.created_epoch_ms != right.created_epoch_ms) {
+            return left.created_epoch_ms < right.created_epoch_ms;
+        }
+        return left.queue_number < right.queue_number;
+    });
+
+    bool changed = false;
+    for (int number : pending_numbers) {
+        QueueEntry& entry = queue_entries_.at(number);
         auto instance_id = FindIdleInstanceLocked();
         if (!instance_id.has_value()) {
             break;
@@ -452,6 +465,10 @@ void FileRequestHandler::DispatchPendingLocked(NatsManager& nats_manager) {
             instance.current_task_id = entry.task_id;
             changed = true;
             logger::log() << "Dispatched task " << entry.task_id << " to " << *instance_id << std::endl;
+        } else {
+            logger::log_error() << "Failed to dispatch oldest pending task " << entry.task_id
+                                << "; preserving FIFO order" << std::endl;
+            break;
         }
     }
     if (changed) {

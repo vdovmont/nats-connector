@@ -129,17 +129,22 @@ bool IsTaskInQueue(const std::string& state) {
 }
 
 std::string ExtractProcessingProgress(const nlohmann::json& cached_state) {
-    if (!cached_state.contains("state") || !cached_state["state"].is_object()) return "";
+    std::string description;
+    if (cached_state.contains("state") && cached_state["state"].is_object()) {
+        description = cached_state["state"].value("desc", "");
+    }
+    if (description.empty() && cached_state.contains("desc") && cached_state["desc"].is_string()) {
+        description = cached_state["desc"].get<std::string>();
+    }
+    if (description.empty() && cached_state.contains("message") && cached_state["message"].is_string()) {
+        description = cached_state["message"].get<std::string>();
+    }
 
-    std::string description = cached_state["state"].value("desc", "");
-    if (description.rfind("Processing ", 0) != 0) return "";
-
-    const size_t version = description.find("Ver:");
-    if (version != std::string::npos) description.erase(version);
-    const size_t last_character = description.find_last_not_of(" \t\r\n");
-    if (last_character == std::string::npos) return "";
-    description.erase(last_character + 1);
-    return description;
+    const size_t processing = description.find("Processing");
+    if (processing == std::string::npos) return "";
+    const size_t percent = description.find('%', processing);
+    if (percent == std::string::npos) return "";
+    return description.substr(processing, percent - processing + 1);
 }
 
 nlohmann::json NormalizeStateResponse(nlohmann::json payload, int query) {

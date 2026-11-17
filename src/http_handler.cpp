@@ -128,6 +128,20 @@ bool IsTaskInQueue(const std::string& state) {
     return !IsTerminalState(state) && state != "mathcore unavailable/restarted" && state.rfind("not found on ", 0) != 0;
 }
 
+std::string ExtractProcessingProgress(const nlohmann::json& cached_state) {
+    if (!cached_state.contains("state") || !cached_state["state"].is_object()) return "";
+
+    std::string description = cached_state["state"].value("desc", "");
+    if (description.rfind("Processing ", 0) != 0) return "";
+
+    const size_t version = description.find("Ver:");
+    if (version != std::string::npos) description.erase(version);
+    const size_t last_character = description.find_last_not_of(" \t\r\n");
+    if (last_character == std::string::npos) return "";
+    description.erase(last_character + 1);
+    return description;
+}
+
 nlohmann::json NormalizeStateResponse(nlohmann::json payload, int query) {
     static constexpr std::array<const char*, 6> state_fields = {
         "query", "globalID", "status", "desc", "solnumbs", "time"};
@@ -405,7 +419,9 @@ void FileRequestHandler::CleanupExpiredQueueEntriesLocked() {
         }
     }
     for (int number : remove_numbers) {
-        task_queue_numbers_.erase(queue_entries_[number].task_id);
+        const std::string task_id = queue_entries_[number].task_id;
+        logger::log() << "Released queue number " << number << " from task " << task_id << std::endl;
+        task_queue_numbers_.erase(task_id);
         queue_entries_.erase(number);
     }
     if (!remove_numbers.empty()) {
@@ -462,7 +478,9 @@ void FileRequestHandler::RemoveQueueEntryLocked(const std::string& task_id) {
     if (it_number == task_queue_numbers_.end()) {
         return;
     }
-    queue_entries_.erase(it_number->second);
+    const int queue_number = it_number->second;
+    logger::log() << "Released queue number " << queue_number << " from task " << task_id << std::endl;
+    queue_entries_.erase(queue_number);
     task_queue_numbers_.erase(it_number);
     PersistQueueStateLocked();
 }
@@ -1194,6 +1212,7 @@ void FileRequestHandler::HandleStart(Poco::Net::HTTPServerRequest& request, std:
             entry.state = "pending";
             queue_entries_[queue_number] = std::move(entry);
             task_queue_numbers_[task_id] = queue_number;
+            logger::log() << "Assigned queue number " << queue_number << " to task " << task_id << std::endl;
             PersistQueueStateLocked();
             DispatchPendingLocked(nats_manager_);
         }
@@ -1381,20 +1400,21 @@ void FileRequestHandler::HandleGetQueue(std::ostream& ostr) {
         std::sort(numbers.begin(), numbers.end());
         for (int number : numbers) {
             const auto& entry = queue_entries_[number];
+            const std::string progress = ExtractProcessingProgress(entry.cached_state);
             response["2. Queue"].push_back(std::to_string(number) + ": " + entry.task_id +
                                            ", assigned: " + (entry.instance_id.empty() ? "none" : entry.instance_id) +
-                                           ", state: " + entry.state);
+                                           (progress.empty() ? ", state: " + entry.state : ", " + progress));
         }
     }
 
     for (const auto& [id, instance] : instances_) {
         response["3. MathCores"][id] = {
-            {"Restart time", FormatEpochSeconds(instance.started_at)},
-            {"State", instance.state},
-            {"Current task",
+            {"1. Restart time", FormatEpochSeconds(instance.started_at)},
+            {"2. State", instance.state},
+            {"3. Current task",
              instance.current_task_id.empty() ? nlohmann::json(nullptr) : nlohmann::json(instance.current_task_id)},
-            {"Version", instance.version},
-            {"Commit hash", instance.commit}};
+            {"4. Version", instance.version},
+            {"5. Commit hash", instance.commit}};
     }
     ostr << response.dump();
 }

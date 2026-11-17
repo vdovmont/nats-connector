@@ -46,6 +46,7 @@ struct QueueEntry {
     std::string state = "pending";
     nlohmann::json cached_state = nlohmann::json::object();
     bool final_state_collected = false;
+    bool restored_after_connector_restart = false;
 };
 
 struct InstanceInfo {
@@ -91,6 +92,7 @@ class FileRequestHandler : public Poco::Net::HTTPRequestHandler {
     static void LoadQueueStateLocked();
     static void PersistQueueStateLocked();
     static void CleanupExpiredQueueEntriesLocked();
+    static void DiscardUnrecoverableRestoredEntriesLocked();
     static int AllocateQueueNumberLocked();
     static std::optional<QueueEntry> FindQueueEntryByNumberLocked(int queue_number);
     static std::optional<QueueEntry> FindQueueEntryByTaskIdLocked(const std::string& task_id);
@@ -139,6 +141,7 @@ class FileRequestHandler : public Poco::Net::HTTPRequestHandler {
     static const std::string kQueueStateFilePath;
     static const std::chrono::system_clock::time_point application_start_time_;
     static std::chrono::steady_clock::time_point assignment_enabled_at_;
+    static std::chrono::steady_clock::time_point startup_recovery_deadline_;
     static std::unordered_map<int, QueueEntry> queue_entries_;
     static std::unordered_map<std::string, int> task_queue_numbers_;
     static std::unordered_map<std::string, InstanceInfo> instances_;

@@ -219,6 +219,7 @@ const std::string FileRequestHandler::kQueueStateFilePath = "queue_state.json";
 const std::chrono::system_clock::time_point FileRequestHandler::application_start_time_ =
     std::chrono::system_clock::now();
 std::chrono::steady_clock::time_point FileRequestHandler::assignment_enabled_at_ = std::chrono::steady_clock::now();
+std::chrono::steady_clock::time_point FileRequestHandler::startup_recovery_deadline_ = std::chrono::steady_clock::now();
 std::unordered_map<int, QueueEntry> FileRequestHandler::queue_entries_;
 std::unordered_map<std::string, int> FileRequestHandler::task_queue_numbers_;
 std::unordered_map<std::string, InstanceInfo> FileRequestHandler::instances_;
@@ -233,6 +234,9 @@ void FileRequestHandler::Configure(const AppSettings& settings) {
     settings_ = settings;
     stopping_.store(false, std::memory_order_release);
     assignment_enabled_at_ = std::chrono::steady_clock::now() + settings_.mathcore_assignment_grace;
+    startup_recovery_deadline_ = std::chrono::steady_clock::now() +
+                                 std::max(settings_.mathcore_assignment_grace, settings_.mathcore_instance_ttl) +
+                                 settings_.mathcore_health_check_interval;
 }
 
 bool FileRequestHandler::StartBackgroundWorker(std::function<void()> worker) {
@@ -368,6 +372,7 @@ void FileRequestHandler::LoadQueueStateLocked() {
             entry.cached_state = entry_json.value("cached_state", nlohmann::json::object());
             entry.final_state_collected = entry_json.value("final_state_collected", false);
             const bool active = IsTaskInQueue(entry.state);
+            entry.restored_after_connector_restart = active;
             if (!active && entry.left_queue_epoch_ms <= kUnsetEpochTime) entry.left_queue_epoch_ms = now;
             if (entry.queue_number > 0 && !entry.task_id.empty() &&
                 (active || entry.last_interaction_epoch_ms + timeout_ms >= now)) {
@@ -427,6 +432,53 @@ void FileRequestHandler::CleanupExpiredQueueEntriesLocked() {
     if (!remove_numbers.empty()) {
         PersistQueueStateLocked();
     }
+}
+
+void FileRequestHandler::DiscardUnrecoverableRestoredEntriesLocked() {
+    LoadQueueStateLocked();
+    if (std::chrono::steady_clock::now() < startup_recovery_deadline_) return;
+
+    const std::int64_t now = NowEpochMilliseconds();
+    const std::int64_t ttl_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(settings_.mathcore_instance_ttl).count();
+    const bool has_alive_instance = std::any_of(instances_.begin(), instances_.end(), [&](const auto& item) {
+        const InstanceInfo& instance = item.second;
+        return instance.state != "unavailable" && instance.state != "registering" &&
+               instance.last_heartbeat_epoch_ms > kUnsetEpochTime && instance.last_heartbeat_epoch_ms + ttl_ms >= now;
+    });
+
+    bool changed = false;
+    for (auto& [_, entry] : queue_entries_) {
+        if (!entry.restored_after_connector_restart || !IsTaskInQueue(entry.state)) continue;
+
+        if (entry.state == "pending" && entry.instance_id.empty()) {
+            if (has_alive_instance) continue;
+        } else {
+            auto instance = instances_.find(entry.instance_id);
+            const bool original_instance_owns_task =
+                instance != instances_.end() && instance->second.state != "unavailable" &&
+                instance->second.state != "registering" && instance->second.current_task_id == entry.task_id;
+            if (original_instance_owns_task) {
+                entry.restored_after_connector_restart = false;
+                continue;
+            }
+        }
+
+        const std::string description = entry.instance_id.empty()
+                                          ? "No MathCore reconnected after connector restart"
+                                          : "Assigned MathCore did not resume task after connector restart";
+        entry.state = "mathcore unavailable/restarted";
+        entry.left_queue_epoch_ms = now;
+        entry.final_state_collected = true;
+        entry.cached_state = {
+            {"solutions", nlohmann::json::array()},
+            {"state", GenerateResponse(entry.queue_number, entry.task_id, Status::Error, description)}};
+        entry.restored_after_connector_restart = false;
+        changed = true;
+        logger::log() << "Discarded restored task " << entry.task_id << " from queue number " << entry.queue_number
+                      << ": " << description << std::endl;
+    }
+    if (changed) PersistQueueStateLocked();
 }
 
 int FileRequestHandler::AllocateQueueNumberLocked() {
@@ -572,6 +624,7 @@ void FileRequestHandler::DispatchPendingLocked(NatsManager& nats_manager) {
         if (nats_manager.Publish(subject, payload)) {
             entry.instance_id = *instance_id;
             entry.state = "assigned";
+            entry.restored_after_connector_restart = false;
             entry.assigned_epoch_ms = NowEpochMilliseconds();
             auto& instance = instances_[*instance_id];
             instance.state = "busy";
@@ -605,10 +658,18 @@ void FileRequestHandler::PollTaskStates(NatsManager& nats_manager) {
         const auto handoff_duration = std::max(settings_.mathcore_assignment_grace, settings_.mathcore_instance_ttl) +
                                       settings_.mathcore_health_check_interval;
         const std::int64_t handoff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(handoff_duration).count();
-        for (const auto& [number, entry] : queue_entries_) {
+        for (auto& [number, entry] : queue_entries_) {
             if (entry.instance_id.empty() || entry.state == "pending" ||
                 entry.state == "mathcore unavailable/restarted") {
                 continue;
+            }
+            if (entry.restored_after_connector_restart) {
+                auto instance = instances_.find(entry.instance_id);
+                const bool ownership_confirmed =
+                    instance != instances_.end() && instance->second.state != "unavailable" &&
+                    instance->second.state != "registering" && instance->second.current_task_id == entry.task_id;
+                if (!ownership_confirmed) continue;
+                entry.restored_after_connector_restart = false;
             }
             if (entry.state == "assigned") {
                 auto instance = instances_.find(entry.instance_id);
@@ -799,6 +860,7 @@ void FileRequestHandler::OnHeartbeat(NatsManager& nats_manager, const nlohmann::
 
             const bool mathcore_owns_task = instance.state != "idle" && !instance.current_task_id.empty() &&
                                             instance.current_task_id == entry.task_id;
+            if (mathcore_owns_task) entry.restored_after_connector_restart = false;
             const bool assignment_grace_elapsed = entry.state != "assigned" ||
                                                   entry.assigned_epoch_ms <= kUnsetEpochTime ||
                                                   entry.assigned_epoch_ms + assignment_grace_ms < now;
@@ -1081,6 +1143,7 @@ bool FileRequestHandler::StartMathCoreSubscriptions(NatsManager& nats_manager) {
                 FlushInactiveExternalStateRequestLogs();
                 std::lock_guard<std::mutex> state_lock(FileRequestHandler::state_mutex_);
                 FileRequestHandler::MarkUnavailableInstancesLocked();
+                FileRequestHandler::DiscardUnrecoverableRestoredEntriesLocked();
             }
         });
     }

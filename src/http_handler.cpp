@@ -19,10 +19,100 @@ namespace {
 
 constexpr int kFirstQueueNumber = 1;
 constexpr int kFirstMathCoreIndex = 1;
-constexpr auto kRegistrationLogRefreshDelay = std::chrono::seconds(1);
 constexpr auto kMathCoreRequestTimeout = std::chrono::seconds(61);
 constexpr auto kRequestCompletionPollInterval = std::chrono::milliseconds(500);
 constexpr auto kNoWait = std::chrono::milliseconds::zero();
+constexpr auto kExternalStateRequestClassificationDelay = std::chrono::seconds(3);
+
+struct ExternalStateRequestSample {
+    std::chrono::steady_clock::time_point time;
+    std::string uri;
+};
+
+struct ExternalStateRequestTracker {
+    std::vector<ExternalStateRequestSample> samples;
+    bool periodic = false;
+    std::chrono::milliseconds interval{0};
+    std::chrono::steady_clock::time_point last_request;
+};
+
+std::mutex g_external_state_requests_mutex;
+std::unordered_map<int, ExternalStateRequestTracker> g_external_state_requests;
+std::unordered_map<std::string, std::string> g_internal_state_polls;
+
+bool IntervalsAreRegular(std::chrono::milliseconds first, std::chrono::milliseconds second) {
+    const auto difference = first > second ? first - second : second - first;
+    const auto tolerance = std::max(std::chrono::milliseconds(250), std::max(first, second) / 4);
+    return difference <= tolerance;
+}
+
+void LogExternalStateRequestAsIs(const ExternalStateRequestSample& sample) {
+    logger::log() << "HTTP request " << sample.uri << std::endl;
+}
+
+void ObserveExternalStateRequest(const std::string& uri, int query) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(g_external_state_requests_mutex);
+    auto& tracker = g_external_state_requests[query];
+
+    if (tracker.periodic) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - tracker.last_request);
+        const auto tolerance = std::max(std::chrono::milliseconds(250), tracker.interval / 2);
+        if (elapsed + tolerance >= tracker.interval && elapsed <= tracker.interval + tolerance) {
+            tracker.interval = (tracker.interval + elapsed) / 2;
+            tracker.last_request = now;
+            return;
+        }
+        logger::log() << "Stopped periodic external /state requests for query " << query << std::endl;
+        tracker = ExternalStateRequestTracker{};
+    }
+
+    tracker.samples.push_back({now, uri});
+    tracker.last_request = now;
+    if (tracker.samples.size() < 3) return;
+
+    const auto first_interval =
+        std::chrono::duration_cast<std::chrono::milliseconds>(tracker.samples[1].time - tracker.samples[0].time);
+    const auto second_interval =
+        std::chrono::duration_cast<std::chrono::milliseconds>(tracker.samples[2].time - tracker.samples[1].time);
+    if (IntervalsAreRegular(first_interval, second_interval)) {
+        tracker.periodic = true;
+        tracker.interval = (first_interval + second_interval) / 2;
+        tracker.samples.clear();
+        logger::log() << "Started periodic external /state requests for query " << query << " (interval about "
+                      << tracker.interval.count() << " ms)" << std::endl;
+        return;
+    }
+
+    for (const auto& sample : tracker.samples) LogExternalStateRequestAsIs(sample);
+    g_external_state_requests.erase(query);
+}
+
+void FlushInactiveExternalStateRequestLogs(bool force = false) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(g_external_state_requests_mutex);
+    for (auto it = g_external_state_requests.begin(); it != g_external_state_requests.end();) {
+        auto& tracker = it->second;
+        auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(kExternalStateRequestClassificationDelay);
+        if (tracker.periodic) {
+            timeout = std::max(timeout, tracker.interval * 5 / 2);
+        } else if (tracker.samples.size() >= 2) {
+            const auto observed_interval = std::chrono::duration_cast<std::chrono::milliseconds>(
+                tracker.samples.back().time - tracker.samples[tracker.samples.size() - 2].time);
+            timeout = std::max(timeout, observed_interval * 5 / 2);
+        }
+        if (!force && now - tracker.last_request <= timeout) {
+            ++it;
+            continue;
+        }
+        if (tracker.periodic) {
+            logger::log() << "Stopped periodic external /state requests for query " << it->first << std::endl;
+        } else {
+            for (const auto& sample : tracker.samples) LogExternalStateRequestAsIs(sample);
+        }
+        it = g_external_state_requests.erase(it);
+    }
+}
 
 void TrySetPromise(const std::shared_ptr<std::promise<nlohmann::json>>& promise, const nlohmann::json& value) {
     try {
@@ -154,6 +244,11 @@ void FileRequestHandler::ShutdownBackgroundWorkers() {
             worker.join();
         }
     }
+    FlushInactiveExternalStateRequestLogs(true);
+    for (const auto& [task_id, instance_id] : g_internal_state_polls) {
+        logger::log() << "Stopped /state polling for task " << task_id << " on " << instance_id << std::endl;
+    }
+    g_internal_state_polls.clear();
 }
 
 std::int64_t FileRequestHandler::NowEpochMilliseconds() {
@@ -514,6 +609,26 @@ void FileRequestHandler::PollTaskStates(NatsManager& nats_manager) {
         }
     }
 
+    std::unordered_map<std::string, std::string> active_polls;
+    for (const auto& target : targets) {
+        active_polls[target.task_id] = target.instance_id;
+        auto existing = g_internal_state_polls.find(target.task_id);
+        if (existing != g_internal_state_polls.end() && existing->second != target.instance_id) {
+            logger::log() << "Stopped /state polling for task " << target.task_id << " on " << existing->second
+                          << std::endl;
+        }
+        if (existing == g_internal_state_polls.end() || existing->second != target.instance_id) {
+            logger::log() << "Started /state polling for task " << target.task_id << " on " << target.instance_id
+                          << std::endl;
+        }
+    }
+    for (const auto& [task_id, instance_id] : g_internal_state_polls) {
+        if (active_polls.find(task_id) == active_polls.end()) {
+            logger::log() << "Stopped /state polling for task " << task_id << " on " << instance_id << std::endl;
+        }
+    }
+    g_internal_state_polls = std::move(active_polls);
+
     std::vector<std::future<nlohmann::json>> requests;
     requests.reserve(targets.size());
     for (const auto& target : targets) {
@@ -623,13 +738,6 @@ void FileRequestHandler::OnRegisterRequest(NatsManager& nats_manager, const nloh
 
     nats_manager.Publish("MathCore.Register.Response." + boot_id, {{"instance_id", assigned_id}});
     logger::log() << "Registered MathCore instance " << assigned_id << std::endl;
-    StartBackgroundWorker([&nats_manager, assigned_id]() {
-        std::this_thread::sleep_for(kRegistrationLogRefreshDelay);
-        if (FileRequestHandler::stopping_.load(std::memory_order_acquire)) {
-            return;
-        }
-        FileRequestHandler::RefreshLogsList(nats_manager, assigned_id);
-    });
 }
 
 void FileRequestHandler::OnHeartbeat(NatsManager& nats_manager, const nlohmann::json& message) {
@@ -952,6 +1060,7 @@ bool FileRequestHandler::StartMathCoreSubscriptions(NatsManager& nats_manager) {
                     return;
                 }
 
+                FlushInactiveExternalStateRequestLogs();
                 std::lock_guard<std::mutex> state_lock(FileRequestHandler::state_mutex_);
                 FileRequestHandler::MarkUnavailableInstancesLocked();
             }
@@ -1001,6 +1110,11 @@ void FileRequestHandler::handleRequest(Poco::Net::HTTPServerRequest& request, Po
     std::ostream& ostr = response.send();
     try {
         const std::string uri = request.getURI();
+        if (uri.find("/state") == 0) {
+            ObserveExternalStateRequest(request.getMethod() + " " + uri, ParseQueryNumber(uri));
+        } else {
+            logger::log() << "HTTP request " << request.getMethod() << " " << uri << std::endl;
+        }
         if (uri.find("/start") == 0) {
             HandleStart(request, ostr);
         } else if (uri.find("/state") == 0) {

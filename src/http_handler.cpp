@@ -3,6 +3,7 @@
 #include <Poco/URI.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <fstream>
@@ -35,6 +36,56 @@ bool IsTerminalState(const std::string& state) {
 
 bool IsTaskInQueue(const std::string& state) {
     return !IsTerminalState(state) && state != "mathcore unavailable/restarted" && state.rfind("not found on ", 0) != 0;
+}
+
+nlohmann::json NormalizeStateResponse(nlohmann::json payload, int query) {
+    static constexpr std::array<const char*, 6> state_fields = {
+        "query", "globalID", "status", "desc", "solnumbs", "time"};
+
+    if (!payload.is_object()) payload = {{"data", std::move(payload)}};
+
+    const bool has_state = payload.contains("state") && payload["state"].is_object();
+    const bool is_flat_state = std::any_of(
+        state_fields.begin(), state_fields.end(), [&](const char* field) { return payload.contains(field); });
+
+    if (!has_state) {
+        nlohmann::json state = {{"query", query},
+                                {"globalID", "null"},
+                                {"status", static_cast<int>(Status::Ok)},
+                                {"desc", payload.value("error", "OK")},
+                                {"solnumbs", 0},
+                                {"time", 0}};
+        if (is_flat_state) {
+            for (const char* field : state_fields) {
+                if (payload.contains(field)) {
+                    state[field] = std::move(payload[field]);
+                    payload.erase(field);
+                }
+            }
+        } else if (payload.contains("error")) {
+            state["status"] = static_cast<int>(Status::Error);
+        }
+        payload["state"] = std::move(state);
+    } else {
+        for (const char* field : state_fields) {
+            if (payload.contains(field)) {
+                payload["state"][field] = std::move(payload[field]);
+                payload.erase(field);
+            }
+        }
+        nlohmann::json& state = payload["state"];
+        if (!state.contains("globalID")) state["globalID"] = "null";
+        if (!state.contains("status")) state["status"] = static_cast<int>(Status::Ok);
+        if (!state.contains("desc")) state["desc"] = "OK";
+        if (!state.contains("solnumbs")) state["solnumbs"] = 0;
+        if (!state.contains("time")) state["time"] = 0;
+    }
+
+    payload["state"]["query"] = query;
+    if (!payload.contains("solutions") || !payload["solutions"].is_array()) {
+        payload["solutions"] = nlohmann::json::array();
+    }
+    return payload;
 }
 
 std::string Lower(std::string value) {
@@ -1023,6 +1074,9 @@ void FileRequestHandler::HandleStart(Poco::Net::HTTPServerRequest& request, std:
 }
 
 void FileRequestHandler::HandleState(std::ostream& ostr, int queue_number) {
+    const auto write_response = [&](nlohmann::json response) {
+        ostr << NormalizeStateResponse(std::move(response), queue_number).dump();
+    };
     QueueEntry entry;
     int pending_position = 0;
     std::optional<QueueEntry> first_active_entry;
@@ -1030,7 +1084,7 @@ void FileRequestHandler::HandleState(std::ostream& ostr, int queue_number) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         auto found = FindQueueEntryByNumberLocked(queue_number);
         if (!found.has_value()) {
-            ostr << GenerateResponse(queue_number, "", Status::Error, "Wrong query number").dump();
+            write_response(GenerateResponse(queue_number, "", Status::Error, "Wrong query number"));
             return;
         }
         TouchQueueEntryLocked(found->task_id);
@@ -1074,13 +1128,12 @@ void FileRequestHandler::HandleState(std::ostream& ostr, int queue_number) {
         nlohmann::json response;
         response["solutions"] = nlohmann::json::array();
         response["state"] = GenerateResponse(queue_number, entry.task_id, Status::Ok, description);
-        ostr << response.dump();
+        write_response(std::move(response));
         return;
     }
     if (entry.state == "mathcore unavailable/restarted") {
-        ostr << GenerateResponse(
-                    queue_number, entry.task_id, Status::Error, "MathCore instance was restarted or unavailable")
-                    .dump();
+        write_response(GenerateResponse(
+            queue_number, entry.task_id, Status::Error, "MathCore instance was restarted or unavailable"));
         return;
     }
 
@@ -1089,7 +1142,7 @@ void FileRequestHandler::HandleState(std::ostream& ostr, int queue_number) {
         nlohmann::json state;
         state["solutions"] = nlohmann::json::array();
         state["state"] = GenerateResponse(queue_number, entry.task_id, Status::Ok, "State is being collected");
-        ostr << state.dump();
+        write_response(std::move(state));
         return;
     }
     if (response.contains("message") || response.contains("error")) {
@@ -1098,13 +1151,13 @@ void FileRequestHandler::HandleState(std::ostream& ostr, int queue_number) {
         state["state"] = response.contains("error")
                            ? GenerateResponse(queue_number, entry.task_id, Status::Error, response["error"])
                            : GenerateResponse(queue_number, entry.task_id, Status::Ok, response["message"]);
-        ostr << state.dump();
+        write_response(std::move(state));
         return;
     }
     if (response.contains("state") && response["state"].is_object()) {
         response["state"]["query"] = queue_number;
     }
-    ostr << response.dump();
+    write_response(std::move(response));
 }
 
 void FileRequestHandler::HandleLogsList(std::ostream& ostr, const nlohmann::json& options) {

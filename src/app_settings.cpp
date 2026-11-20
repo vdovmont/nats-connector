@@ -13,20 +13,24 @@
 
 namespace {
 
-constexpr std::array<std::pair<const char*, const char*>, 9> kDefaultSettings = {{
-    {"nats_url", "nats://localhost:4222"},
-    {"nats_reconnect_interval_sec", "5"},
-    {"queue_entry_timeout_sec", "30"},
-    {"mathcore_state_poll_interval_sec", "1"},
-    {"mathcore_cancellation_grace_sec", "5"},
-    {"mathcore_instance_ttl_sec", "5"},
-    {"mathcore_assignment_grace_sec", "5"},
-    {"mathcore_instance_release_sec", "10"},
-    {"mathcore_health_check_interval_sec", "1"},
-}};
+using SerializedSettings = std::array<std::pair<const char*, std::string>, 9>;
 
-void WriteDefaultSettings(std::ostream& output) {
-    for (const auto& [key, value] : kDefaultSettings) {
+SerializedSettings SerializeSettings(const AppSettings& settings) {
+    return {{
+        {"nats_url", settings.nats_url},
+        {"nats_reconnect_interval_sec", std::to_string(settings.nats_reconnect_interval.count())},
+        {"queue_entry_timeout_sec", std::to_string(settings.queue_entry_timeout.count())},
+        {"mathcore_state_poll_interval_sec", std::to_string(settings.mathcore_state_poll_interval.count())},
+        {"mathcore_cancellation_grace_sec", std::to_string(settings.mathcore_cancellation_grace.count())},
+        {"mathcore_instance_ttl_sec", std::to_string(settings.mathcore_instance_ttl.count())},
+        {"mathcore_assignment_grace_sec", std::to_string(settings.mathcore_assignment_grace.count())},
+        {"mathcore_instance_release_sec", std::to_string(settings.mathcore_instance_release.count())},
+        {"mathcore_health_check_interval_sec", std::to_string(settings.mathcore_health_check_interval.count())},
+    }};
+}
+
+void WriteDefaultSettings(std::ostream& output, const AppSettings& defaults) {
+    for (const auto& [key, value] : SerializeSettings(defaults)) {
         output << key << '=' << value << '\n';
     }
 }
@@ -57,9 +61,11 @@ std::unordered_map<std::string, std::string> ReadValues(const std::string& path)
     return values;
 }
 
-void AddMissingDefaults(const std::string& path, std::unordered_map<std::string, std::string>& values) {
-    std::vector<std::pair<const char*, const char*>> missing;
-    for (const auto& setting : kDefaultSettings) {
+void AddMissingDefaults(const std::string& path,
+                        std::unordered_map<std::string, std::string>& values,
+                        const AppSettings& defaults) {
+    std::vector<std::pair<const char*, std::string>> missing;
+    for (const auto& setting : SerializeSettings(defaults)) {
         if (values.find(setting.first) == values.end()) {
             missing.push_back(setting);
         }
@@ -112,14 +118,14 @@ AppSettings LoadAppSettings(const std::string& path) {
         std::ifstream probe(path);
         if (!probe.good()) {
             std::ofstream output(path, std::ios::trunc);
-            WriteDefaultSettings(output);
+            WriteDefaultSettings(output, settings);
             logger::log() << "Created default settings.ini" << std::endl;
             return settings;
         }
     }
 
     auto values = ReadValues(path);
-    AddMissingDefaults(path, values);
+    AddMissingDefaults(path, values, settings);
     if (auto it = values.find("nats_url"); it != values.end() && !it->second.empty()) {
         settings.nats_url = it->second;
     } else {

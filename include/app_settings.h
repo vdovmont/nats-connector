@@ -6,7 +6,7 @@
 struct AppSettings {
     std::string nats_url = "nats://localhost:4222";
     std::chrono::seconds nats_reconnect_interval{5};
-    std::chrono::seconds queue_entry_timeout{30};
+    std::chrono::seconds queue_entry_timeout{86400};
     std::chrono::seconds mathcore_state_poll_interval{1};
     std::chrono::seconds mathcore_cancellation_grace{5};
     std::chrono::seconds mathcore_instance_ttl{5};

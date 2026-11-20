@@ -157,3 +157,18 @@ AppSettings LoadAppSettings(const std::string& path) {
     }
     return settings;
 }
+
+bool AppSettingsEqual(const AppSettings& lhs, const AppSettings& rhs) {
+    return SerializeSettings(lhs) == SerializeSettings(rhs);
+}
+
+void LogAppSettingsChanges(const AppSettings& old_settings, const AppSettings& new_settings) {
+    const auto old_values = SerializeSettings(old_settings);
+    const auto new_values = SerializeSettings(new_settings);
+    for (size_t i = 0; i < old_values.size(); ++i) {
+        if (old_values[i].second != new_values[i].second) {
+            logger::log() << "Setting [" << old_values[i].first << "] changed from [" << old_values[i].second
+                          << "] to [" << new_values[i].second << "]" << std::endl;
+        }
+    }
+}

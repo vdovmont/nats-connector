@@ -16,3 +16,5 @@ struct AppSettings {
 };
 
 AppSettings LoadAppSettings(const std::string& path = "settings.ini");
+bool AppSettingsEqual(const AppSettings& lhs, const AppSettings& rhs);
+void LogAppSettingsChanges(const AppSettings& old_settings, const AppSettings& new_settings);

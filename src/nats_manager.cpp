@@ -19,7 +19,9 @@ NatsManager::~NatsManager() {
     Disconnect();
 }
 
-bool NatsManager::Connect(const std::string& server_url) {
+bool NatsManager::Connect(const std::string& server_url) { return ConnectInternal(server_url, true); }
+
+bool NatsManager::ConnectInternal(const std::string& server_url, bool log_error) {
     std::unique_lock<std::mutex> lock(conn_mutex_);
     if (connected_.load(std::memory_order_acquire) && conn_) {
         return true;
@@ -34,7 +36,9 @@ bool NatsManager::Connect(const std::string& server_url) {
     }
     natsStatus status = natsConnection_ConnectTo(&conn_, server_url.c_str());
     if (status != NATS_OK) {
-        logger::log_error() << "NATS connect failed: " << natsStatus_GetText(status) << "\n";
+        if (log_error) {
+            logger::log_error() << "NATS connect failed: " << natsStatus_GetText(status) << "\n";
+        }
         return false;
     }
     connected_.store(true, std::memory_order_release);
@@ -70,23 +74,35 @@ void NatsManager::StartReconnectLoop(const std::string& server_url,
                                      std::function<void()> on_connected,
                                      std::function<void()> on_disconnected) {
     StopReconnectLoop();
-    server_url_ = server_url;
+    {
+        std::lock_guard<std::mutex> lock(reconnect_mutex_);
+        server_url_ = server_url;
+        reconnect_interval_ = reconnect_interval;
+    }
     stop_reconnect_.store(false, std::memory_order_release);
 
-    reconnect_thread_ = std::thread([this, reconnect_interval, on_connected, on_disconnected]() {
+    reconnect_thread_ = std::thread([this, on_connected, on_disconnected]() {
         bool was_connected = false;
+        bool connection_failure_logged = false;
         while (!stop_reconnect_.load(std::memory_order_acquire)) {
             bool is_connected = CheckConnection();
             if (!is_connected) {
                 if (was_connected && on_disconnected) {
                     on_disconnected();
                 }
-                if (Connect(server_url_)) {
+                std::string server_url;
+                {
+                    std::lock_guard<std::mutex> lock(reconnect_mutex_);
+                    server_url = server_url_;
+                }
+                if (ConnectInternal(server_url, !connection_failure_logged)) {
+                    connection_failure_logged = false;
                     if (on_connected) {
                         on_connected();
                     }
                     was_connected = true;
                 } else {
+                    connection_failure_logged = true;
                     was_connected = false;
                 }
             } else {
@@ -95,13 +111,29 @@ void NatsManager::StartReconnectLoop(const std::string& server_url,
                 }
                 was_connected = true;
             }
-            std::this_thread::sleep_for(reconnect_interval);
+            std::unique_lock<std::mutex> lock(reconnect_mutex_);
+            reconnect_cv_.wait_for(lock, reconnect_interval_);
         }
     });
 }
 
+void NatsManager::UpdateReconnectSettings(const std::string& server_url, std::chrono::seconds reconnect_interval) {
+    bool server_changed = false;
+    {
+        std::lock_guard<std::mutex> lock(reconnect_mutex_);
+        server_changed = server_url_ != server_url;
+        server_url_ = server_url;
+        reconnect_interval_ = reconnect_interval;
+    }
+    if (server_changed) {
+        Disconnect();
+    }
+    reconnect_cv_.notify_all();
+}
+
 void NatsManager::StopReconnectLoop() {
     stop_reconnect_.store(true, std::memory_order_release);
+    reconnect_cv_.notify_all();
     if (reconnect_thread_.joinable()) {
         reconnect_thread_.join();
     }

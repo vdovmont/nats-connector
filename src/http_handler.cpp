@@ -236,12 +236,19 @@ std::condition_variable FileRequestHandler::workers_cv_;
 std::vector<std::thread> FileRequestHandler::workers_;
 
 void FileRequestHandler::Configure(const AppSettings& settings) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     settings_ = settings;
     stopping_.store(false, std::memory_order_release);
     assignment_enabled_at_ = std::chrono::steady_clock::now() + settings_.mathcore_assignment_grace;
     startup_recovery_deadline_ = std::chrono::steady_clock::now() +
                                  std::max(settings_.mathcore_assignment_grace, settings_.mathcore_instance_ttl) +
                                  settings_.mathcore_health_check_interval;
+}
+
+void FileRequestHandler::UpdateSettings(const AppSettings& settings) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    settings_ = settings;
+    workers_cv_.notify_all();
 }
 
 bool FileRequestHandler::StartBackgroundWorker(std::function<void()> worker) {
@@ -1135,11 +1142,14 @@ bool FileRequestHandler::StartMathCoreSubscriptions(NatsManager& nats_manager) {
         health_monitor_scheduled_ = true;
         StartBackgroundWorker([]() {
             while (!FileRequestHandler::stopping_.load(std::memory_order_acquire)) {
+                std::chrono::seconds interval;
+                {
+                    std::lock_guard<std::mutex> state_lock(FileRequestHandler::state_mutex_);
+                    interval = FileRequestHandler::settings_.mathcore_health_check_interval;
+                }
                 std::unique_lock<std::mutex> worker_lock(FileRequestHandler::workers_mutex_);
-                const bool stopping = FileRequestHandler::workers_cv_.wait_for(
-                    worker_lock, FileRequestHandler::settings_.mathcore_health_check_interval, []() {
-                        return FileRequestHandler::stopping_.load(std::memory_order_acquire);
-                    });
+                FileRequestHandler::workers_cv_.wait_for(worker_lock, interval);
+                const bool stopping = FileRequestHandler::stopping_.load(std::memory_order_acquire);
                 worker_lock.unlock();
                 if (stopping) {
                     return;
@@ -1157,11 +1167,14 @@ bool FileRequestHandler::StartMathCoreSubscriptions(NatsManager& nats_manager) {
         StartBackgroundWorker([&nats_manager]() {
             while (!FileRequestHandler::stopping_.load(std::memory_order_acquire)) {
                 FileRequestHandler::PollTaskStates(nats_manager);
+                std::chrono::seconds interval;
+                {
+                    std::lock_guard<std::mutex> state_lock(FileRequestHandler::state_mutex_);
+                    interval = FileRequestHandler::settings_.mathcore_state_poll_interval;
+                }
                 std::unique_lock<std::mutex> worker_lock(FileRequestHandler::workers_mutex_);
-                const bool stopping = FileRequestHandler::workers_cv_.wait_for(
-                    worker_lock, FileRequestHandler::settings_.mathcore_state_poll_interval, []() {
-                        return FileRequestHandler::stopping_.load(std::memory_order_acquire);
-                    });
+                FileRequestHandler::workers_cv_.wait_for(worker_lock, interval);
+                const bool stopping = FileRequestHandler::stopping_.load(std::memory_order_acquire);
                 if (stopping) return;
             }
         });
@@ -1626,12 +1639,56 @@ int ServerApp::main(const std::vector<std::string>&) {
         settings.nats_url,
         settings.nats_reconnect_interval,
         [&]() {
-            logger::log() << "Connected to NATS server at " << settings.nats_url << std::endl;
+            logger::log() << "Connected to NATS server" << std::endl;
             FileRequestHandler::StartMathCoreSubscriptions(nats_manager);
         },
         [&]() { FileRequestHandler::ResetMathCoreSubscriptions(); });
 
+    std::atomic<bool> stop_settings_watcher{false};
+    std::thread settings_watcher([&]() {
+        auto read_file = [&]() -> std::optional<std::string> {
+            std::ifstream input(settings_path, std::ios::binary);
+            if (!input.is_open()) return std::nullopt;
+            return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        };
+
+        std::optional<std::string> applied_content = read_file();
+        std::optional<std::string> candidate_content;
+        int stable_checks = 0;
+        while (!stop_settings_watcher.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            const auto current_content = read_file();
+            if (!current_content || current_content == applied_content) {
+                candidate_content.reset();
+                stable_checks = 0;
+                continue;
+            }
+            if (current_content != candidate_content) {
+                candidate_content = current_content;
+                stable_checks = 1;
+                continue;
+            }
+            if (++stable_checks < 2) continue;
+
+            AppSettings new_settings = LoadAppSettings(settings_path.string());
+            applied_content = read_file();
+            candidate_content.reset();
+            stable_checks = 0;
+            if (AppSettingsEqual(settings, new_settings)) continue;
+
+            LogAppSettingsChanges(settings, new_settings);
+            FileRequestHandler::UpdateSettings(new_settings);
+            if (settings.nats_url != new_settings.nats_url) {
+                FileRequestHandler::ResetMathCoreSubscriptions();
+            }
+            nats_manager.UpdateReconnectSettings(new_settings.nats_url, new_settings.nats_reconnect_interval);
+            settings = new_settings;
+        }
+    });
+
     waitForTerminationRequest();
+    stop_settings_watcher.store(true, std::memory_order_release);
+    settings_watcher.join();
     srv.stop();
     nats_manager.StopReconnectLoop();
     FileRequestHandler::ShutdownBackgroundWorkers();

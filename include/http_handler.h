@@ -73,6 +73,7 @@ class FileRequestHandler : public Poco::Net::HTTPRequestHandler {
     void handleRequest(Poco::Net::HTTPServerRequest& request, Poco::Net::HTTPServerResponse& response) override;
 
     static void Configure(const AppSettings& settings);
+    static void UpdateSettings(const AppSettings& settings);
     static bool StartMathCoreSubscriptions(NatsManager& nats_manager);
     static void ResetMathCoreSubscriptions();
     static void ShutdownBackgroundWorkers();

@@ -33,6 +33,7 @@ class NatsManager {
                             std::chrono::seconds reconnect_interval,
                             std::function<void()> on_connected = {},
                             std::function<void()> on_disconnected = {});
+    void UpdateReconnectSettings(const std::string& server_url, std::chrono::seconds reconnect_interval);
     void StopReconnectLoop();
     bool Publish(const std::string& subject, const nlohmann::json& message);
     bool Subscribe(const std::string& subject,
@@ -44,6 +45,7 @@ class NatsManager {
     natsConnection* get_connection() const { return conn_; }
 
   private:
+    bool ConnectInternal(const std::string& server_url, bool log_error);
     void DisconnectLocked(std::vector<natsSubscription*>& subs_to_destroy, natsConnection*& conn_to_destroy);
     void FinalizeDisconnect(std::vector<natsSubscription*>& subs_to_destroy, natsConnection* conn_to_destroy);
     void WaitForCallbacks();
@@ -57,7 +59,10 @@ class NatsManager {
     size_t active_callbacks_{0};
     std::atomic<bool> stop_reconnect_{false};
     std::thread reconnect_thread_;
+    std::mutex reconnect_mutex_;
+    std::condition_variable reconnect_cv_;
     std::string server_url_;
+    std::chrono::seconds reconnect_interval_{5};
     std::unordered_map<std::string, natsSubscription*> subs_;
     std::unordered_map<natsSubscription*, std::function<void(const std::string&, const nlohmann::json&)>> callbacks_;
 

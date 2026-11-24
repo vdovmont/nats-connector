@@ -1256,6 +1256,8 @@ void FileRequestHandler::handleRequest(Poco::Net::HTTPServerRequest& request, Po
             HandleNatsGetLog(ostr, GetQueryParam(uri, "id"));
         } else if (uri.find("/changesettings") == 0) {
             HandleChangeSettings(request, ostr, GetQueryParam(uri, "id"));
+        } else if (uri.find("/viewsettings") == 0) {
+            HandleViewSettings(ostr, GetQueryParam(uri, "id"));
         } else {
             ostr << nlohmann::json({{"error", "unknown command"}}).dump();
         }
@@ -1326,6 +1328,27 @@ void FileRequestHandler::HandleChangeSettings(Poco::Net::HTTPServerRequest& requ
         status.push_back("No settings were changed");
     }
     ostr << nlohmann::json({{"Status", status}}).dump();
+}
+
+void FileRequestHandler::HandleViewSettings(std::ostream& ostr, const std::string& instance_id) {
+    if (!instance_id.empty()) {
+        nlohmann::json response = RequestMathCore(nats_manager_,
+                                                  instance_id,
+                                                  "ViewSettings.Request",
+                                                  nlohmann::json::object(),
+                                                  "ViewSettings " + instance_id);
+        ostr << nlohmann::json({{"ID", instance_id}, {"Settings", response}}).dump();
+        return;
+    }
+
+    nlohmann::json response = nlohmann::json::object();
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        for (const auto& [name, value] : GetAppSettingsValues(settings_)) {
+            response[name] = value;
+        }
+    }
+    ostr << response.dump();
 }
 
 void FileRequestHandler::HandleStart(Poco::Net::HTTPServerRequest& request, std::ostream& ostr) {

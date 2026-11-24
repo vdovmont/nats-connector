@@ -174,6 +174,15 @@ AppSettings LoadAppSettings(const std::string& path) {
     return settings;
 }
 
+std::vector<std::pair<std::string, std::string>> GetAppSettingsValues(const AppSettings& settings) {
+    std::vector<std::pair<std::string, std::string>> values;
+    values.reserve(SerializedSettings{}.size());
+    for (const auto& [name, value] : SerializeSettings(settings)) {
+        values.emplace_back(name, value);
+    }
+    return values;
+}
+
 bool ApplyAppSetting(AppSettings& settings, const std::string& name, const std::string& value, std::string& error) {
     const auto string_descriptor = std::find_if(kStringSettingDescriptors.begin(),
                                                 kStringSettingDescriptors.end(),

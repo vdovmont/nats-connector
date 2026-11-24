@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct AppSettings {
@@ -17,6 +18,7 @@ struct AppSettings {
 };
 
 AppSettings LoadAppSettings(const std::string& path = "settings.ini");
+std::vector<std::pair<std::string, std::string>> GetAppSettingsValues(const AppSettings& settings);
 bool ApplyAppSetting(AppSettings& settings, const std::string& name, const std::string& value, std::string& error);
 bool SaveAppSettings(const std::string& path, const AppSettings& settings, std::string& error);
 bool AppSettingsEqual(const AppSettings& lhs, const AppSettings& rhs);

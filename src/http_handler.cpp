@@ -818,6 +818,7 @@ void FileRequestHandler::OnRegisterRequest(NatsManager& nats_manager, const nloh
 
         InstanceInfo& instance = instances_[assigned_id];
         instance.instance_id = assigned_id;
+        instance.boot_id = boot_id;
         // Registration assigns an ID, but MathCore may not have installed its task
         // subscriptions yet. The first heartbeat changes this to idle/busy and is
         // the readiness signal used for dispatch.
@@ -830,6 +831,45 @@ void FileRequestHandler::OnRegisterRequest(NatsManager& nats_manager, const nloh
 
     nats_manager.Publish("MathCore.Register.Response." + boot_id, {{"instance_id", assigned_id}});
     logger::log() << "Registered MathCore instance " << assigned_id << std::endl;
+}
+
+void FileRequestHandler::OnShutdown(NatsManager& nats_manager, const nlohmann::json& message) {
+    const std::string instance_id = message.value("instance_id", "");
+    const std::string boot_id = message.value("boot_id", "");
+    if (instance_id.empty() || boot_id.empty()) {
+        logger::log_error() << "Ignoring invalid MathCore shutdown notification" << std::endl;
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const auto instance = instances_.find(instance_id);
+        if (instance == instances_.end()) return;
+        if (instance->second.boot_id != boot_id) {
+            logger::log() << "Ignoring stale shutdown notification for MathCore " << instance_id << std::endl;
+            return;
+        }
+
+        const std::int64_t now = NowEpochMilliseconds();
+        bool queue_changed = false;
+        for (auto& [_, entry] : queue_entries_) {
+            if (entry.instance_id == instance_id && IsTaskInQueue(entry.state)) {
+                entry.state = "mathcore unavailable/restarted";
+                entry.left_queue_epoch_ms = now;
+                entry.final_state_collected = true;
+                queue_changed = true;
+            }
+        }
+        if (queue_changed) PersistQueueStateLocked();
+
+        instances_.erase(instance);
+        logs_index_.erase(std::remove_if(logs_index_.begin(),
+                                         logs_index_.end(),
+                                         [&](const LogEntry& entry) { return entry.instance_id == instance_id; }),
+                          logs_index_.end());
+        DispatchPendingLocked(nats_manager);
+    }
+    logger::log() << "Released MathCore instance " << instance_id << " after graceful shutdown" << std::endl;
 }
 
 void FileRequestHandler::OnHeartbeat(NatsManager& nats_manager, const nlohmann::json& message) {
@@ -852,6 +892,9 @@ void FileRequestHandler::OnHeartbeat(NatsManager& nats_manager, const nlohmann::
 
         InstanceInfo& instance = instances_[instance_id];
         instance.instance_id = instance_id;
+        if (message.contains("boot_id") && message["boot_id"].is_string()) {
+            instance.boot_id = message["boot_id"].get<std::string>();
+        }
         instance.state = message.value("state", "idle");
         instance.current_task_id = message.contains("current_task_id") && !message["current_task_id"].is_null()
                                      ? message["current_task_id"].get<std::string>()
@@ -1128,6 +1171,11 @@ bool FileRequestHandler::StartMathCoreSubscriptions(NatsManager& nats_manager) {
     ok = nats_manager.Subscribe("MathCore.*.Heartbeat",
                                 [&nats_manager](const std::string&, const nlohmann::json& message) {
                                     FileRequestHandler::OnHeartbeat(nats_manager, message);
+                                }) &&
+         ok;
+    ok = nats_manager.Subscribe("MathCore.*.Shutdown",
+                                [&nats_manager](const std::string&, const nlohmann::json& message) {
+                                    FileRequestHandler::OnShutdown(nats_manager, message);
                                 }) &&
          ok;
     ok = nats_manager.Subscribe("MathCore.*.Task.*",

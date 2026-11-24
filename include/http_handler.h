@@ -51,6 +51,7 @@ struct QueueEntry {
 
 struct InstanceInfo {
     std::string instance_id;
+    std::string boot_id;
     std::string state = "unavailable";
     std::string current_task_id;
     std::int64_t started_at = kUnsetEpochTime;
@@ -107,6 +108,7 @@ class FileRequestHandler : public Poco::Net::HTTPRequestHandler {
 
     static void OnRegisterRequest(NatsManager& nats_manager, const nlohmann::json& message);
     static void OnHeartbeat(NatsManager& nats_manager, const nlohmann::json& message);
+    static void OnShutdown(NatsManager& nats_manager, const nlohmann::json& message);
     static void OnTaskEvent(NatsManager& nats_manager, const std::string& subject, const nlohmann::json& message);
     static void OnLogsUpdated(const nlohmann::json& message);
     static void RefreshLogsList(NatsManager& nats_manager, const std::string& instance_id);

@@ -13,20 +13,51 @@
 
 namespace {
 
-using SerializedSettings = std::array<std::pair<const char*, std::string>, 9>;
+struct DurationSettingDescriptor {
+    const char* name;
+    std::chrono::seconds AppSettings::* member;
+    int minimum;
+};
+
+struct StringSettingDescriptor {
+    const char* name;
+    std::string AppSettings::* member;
+    bool (*validator)(const std::string&);
+    const char* validation_error;
+};
+
+bool IsValidNatsUrl(const std::string& value) { return value.rfind("nats://", 0) == 0; }
+
+constexpr std::array kStringSettingDescriptors{
+    StringSettingDescriptor{"nats_url", &AppSettings::nats_url, IsValidNatsUrl, "value must start with nats://"},
+};
+
+constexpr std::array kDurationSettingDescriptors{
+    DurationSettingDescriptor{"nats_reconnect_interval_sec", &AppSettings::nats_reconnect_interval, 1},
+    DurationSettingDescriptor{"queue_entry_timeout_sec", &AppSettings::queue_entry_timeout, 1},
+    DurationSettingDescriptor{"mathcore_state_poll_interval_sec", &AppSettings::mathcore_state_poll_interval, 1},
+    DurationSettingDescriptor{"mathcore_cancellation_grace_sec", &AppSettings::mathcore_cancellation_grace, 1},
+    DurationSettingDescriptor{"mathcore_instance_ttl_sec", &AppSettings::mathcore_instance_ttl, 1},
+    DurationSettingDescriptor{"mathcore_assignment_grace_sec", &AppSettings::mathcore_assignment_grace, 0},
+    DurationSettingDescriptor{"mathcore_instance_release_sec", &AppSettings::mathcore_instance_release, 1},
+    DurationSettingDescriptor{"mathcore_health_check_interval_sec", &AppSettings::mathcore_health_check_interval, 1},
+};
+
+using SerializedSettings = std::array<std::pair<const char*, std::string>,
+                                      kStringSettingDescriptors.size() + kDurationSettingDescriptors.size()>;
 
 SerializedSettings SerializeSettings(const AppSettings& settings) {
-    return {{
-        {"nats_url", settings.nats_url},
-        {"nats_reconnect_interval_sec", std::to_string(settings.nats_reconnect_interval.count())},
-        {"queue_entry_timeout_sec", std::to_string(settings.queue_entry_timeout.count())},
-        {"mathcore_state_poll_interval_sec", std::to_string(settings.mathcore_state_poll_interval.count())},
-        {"mathcore_cancellation_grace_sec", std::to_string(settings.mathcore_cancellation_grace.count())},
-        {"mathcore_instance_ttl_sec", std::to_string(settings.mathcore_instance_ttl.count())},
-        {"mathcore_assignment_grace_sec", std::to_string(settings.mathcore_assignment_grace.count())},
-        {"mathcore_instance_release_sec", std::to_string(settings.mathcore_instance_release.count())},
-        {"mathcore_health_check_interval_sec", std::to_string(settings.mathcore_health_check_interval.count())},
-    }};
+    SerializedSettings serialized;
+    for (size_t i = 0; i < kStringSettingDescriptors.size(); ++i) {
+        const auto& descriptor = kStringSettingDescriptors[i];
+        serialized[i] = {descriptor.name, settings.*descriptor.member};
+    }
+    for (size_t i = 0; i < kDurationSettingDescriptors.size(); ++i) {
+        const auto& descriptor = kDurationSettingDescriptors[i];
+        serialized[i + kStringSettingDescriptors.size()] = {descriptor.name,
+                                                            std::to_string((settings.*descriptor.member).count())};
+    }
+    return serialized;
 }
 
 void WriteDefaultSettings(std::ostream& output, const AppSettings& defaults) {
@@ -126,49 +157,123 @@ AppSettings LoadAppSettings(const std::string& path) {
 
     auto values = ReadValues(path);
     AddMissingDefaults(path, values, settings);
-    if (auto it = values.find("nats_url"); it != values.end() && !it->second.empty()) {
-        settings.nats_url = it->second;
-    } else {
-        logger::log_error() << "settings.ini missing or empty nats_url; using default" << std::endl;
+    for (const auto& descriptor : kStringSettingDescriptors) {
+        const auto value = values.find(descriptor.name);
+        if (value != values.end() && descriptor.validator(value->second)) {
+            settings.*descriptor.member = value->second;
+        } else {
+            logger::log_error() << "settings.ini invalid " << descriptor.name << "; " << descriptor.validation_error
+                                << "; using default" << std::endl;
+        }
     }
-    if (auto value = ParseInt(values, "nats_reconnect_interval_sec", 1)) {
-        settings.nats_reconnect_interval = std::chrono::seconds(*value);
-    }
-    if (auto value = ParseInt(values, "queue_entry_timeout_sec", 1)) {
-        settings.queue_entry_timeout = std::chrono::seconds(*value);
-    }
-    if (auto value = ParseInt(values, "mathcore_state_poll_interval_sec", 1)) {
-        settings.mathcore_state_poll_interval = std::chrono::seconds(*value);
-    }
-    if (auto value = ParseInt(values, "mathcore_cancellation_grace_sec", 1)) {
-        settings.mathcore_cancellation_grace = std::chrono::seconds(*value);
-    }
-    if (auto value = ParseInt(values, "mathcore_instance_ttl_sec", 1)) {
-        settings.mathcore_instance_ttl = std::chrono::seconds(*value);
-    }
-    if (auto value = ParseInt(values, "mathcore_assignment_grace_sec", 0)) {
-        settings.mathcore_assignment_grace = std::chrono::seconds(*value);
-    }
-    if (auto value = ParseInt(values, "mathcore_instance_release_sec", 1)) {
-        settings.mathcore_instance_release = std::chrono::seconds(*value);
-    }
-    if (auto value = ParseInt(values, "mathcore_health_check_interval_sec", 1)) {
-        settings.mathcore_health_check_interval = std::chrono::seconds(*value);
+    for (const auto& descriptor : kDurationSettingDescriptors) {
+        if (auto value = ParseInt(values, descriptor.name, descriptor.minimum)) {
+            settings.*descriptor.member = std::chrono::seconds(*value);
+        }
     }
     return settings;
+}
+
+bool ApplyAppSetting(AppSettings& settings, const std::string& name, const std::string& value, std::string& error) {
+    const auto string_descriptor = std::find_if(kStringSettingDescriptors.begin(),
+                                                kStringSettingDescriptors.end(),
+                                                [&](const auto& item) { return name == item.name; });
+    if (string_descriptor != kStringSettingDescriptors.end()) {
+        if (!string_descriptor->validator(value)) {
+            error = "invalid value for " + name + ": " + string_descriptor->validation_error;
+            return false;
+        }
+        settings.*string_descriptor->member = value;
+        return true;
+    }
+
+    const auto descriptor = std::find_if(kDurationSettingDescriptors.begin(),
+                                         kDurationSettingDescriptors.end(),
+                                         [&](const auto& item) { return name == item.name; });
+    if (descriptor == kDurationSettingDescriptors.end()) {
+        error = "unknown setting: " + name;
+        return false;
+    }
+
+    int parsed_value = 0;
+    try {
+        size_t parsed = 0;
+        parsed_value = std::stoi(value, &parsed);
+        if (parsed != value.size() || parsed_value < descriptor->minimum) {
+            throw std::invalid_argument("invalid range");
+        }
+    } catch (const std::exception&) {
+        error = "invalid value for " + name + ": " + value;
+        return false;
+    }
+
+    settings.*descriptor->member = std::chrono::seconds(parsed_value);
+    return true;
+}
+
+bool SaveAppSettings(const std::string& path, const AppSettings& settings, std::string& error) {
+    const auto serialized = SerializeSettings(settings);
+    std::unordered_map<std::string, std::string> replacements;
+    for (const auto& [name, value] : serialized) replacements[name] = value;
+
+    std::vector<std::string> lines;
+    std::unordered_map<std::string, bool> found;
+    {
+        std::ifstream input(path);
+        std::string line;
+        while (std::getline(input, line)) {
+            const std::string trimmed = Trim(line);
+            if (!trimmed.empty() && trimmed[0] != '#' && trimmed[0] != ';') {
+                const size_t separator = trimmed.find('=');
+                if (separator != std::string::npos) {
+                    const std::string name = Trim(trimmed.substr(0, separator));
+                    auto replacement = replacements.find(name);
+                    if (replacement != replacements.end()) {
+                        line = name + '=' + replacement->second;
+                        found[name] = true;
+                    }
+                }
+            }
+            lines.push_back(std::move(line));
+        }
+    }
+
+    for (const auto& [name, value] : serialized) {
+        if (!found[name]) lines.push_back(std::string(name) + '=' + value);
+    }
+
+    std::ofstream output(path, std::ios::trunc);
+    if (!output.is_open()) {
+        error = "failed to open settings file for writing";
+        return false;
+    }
+    for (const auto& line : lines) output << line << '\n';
+    if (!output.good()) {
+        error = "failed to write settings file";
+        return false;
+    }
+    return true;
 }
 
 bool AppSettingsEqual(const AppSettings& lhs, const AppSettings& rhs) {
     return SerializeSettings(lhs) == SerializeSettings(rhs);
 }
 
-void LogAppSettingsChanges(const AppSettings& old_settings, const AppSettings& new_settings) {
+std::vector<std::string> DescribeAppSettingsChanges(const AppSettings& old_settings, const AppSettings& new_settings) {
     const auto old_values = SerializeSettings(old_settings);
     const auto new_values = SerializeSettings(new_settings);
+    std::vector<std::string> changes;
     for (size_t i = 0; i < old_values.size(); ++i) {
         if (old_values[i].second != new_values[i].second) {
-            logger::log() << "Setting [" << old_values[i].first << "] changed from [" << old_values[i].second
-                          << "] to [" << new_values[i].second << "]" << std::endl;
+            changes.push_back("Setting [" + std::string(old_values[i].first) + "] changed from [" +
+                              old_values[i].second + "] to [" + new_values[i].second + "]");
         }
+    }
+    return changes;
+}
+
+void LogAppSettingsChanges(const AppSettings& old_settings, const AppSettings& new_settings) {
+    for (const auto& change : DescribeAppSettingsChanges(old_settings, new_settings)) {
+        logger::log() << change << std::endl;
     }
 }

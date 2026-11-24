@@ -129,6 +129,9 @@ class FileRequestHandler : public Poco::Net::HTTPRequestHandler {
     void HandleStopCalculation(std::ostream& ostr, const std::string& id);
     void HandleNatsLogsList(std::ostream& ostr);
     void HandleNatsGetLog(std::ostream& ostr, const std::string& id);
+    void HandleChangeSettings(Poco::Net::HTTPServerRequest& request,
+                              std::ostream& ostr,
+                              const std::string& instance_id);
     nlohmann::json PackLogFileToJson(const std::filesystem::path& log_path);
 
     NatsManager& nats_manager_;

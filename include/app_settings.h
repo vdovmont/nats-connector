@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <string>
+#include <vector>
 
 struct AppSettings {
     std::string nats_url = "nats://localhost:4222";
@@ -16,5 +17,8 @@ struct AppSettings {
 };
 
 AppSettings LoadAppSettings(const std::string& path = "settings.ini");
+bool ApplyAppSetting(AppSettings& settings, const std::string& name, const std::string& value, std::string& error);
+bool SaveAppSettings(const std::string& path, const AppSettings& settings, std::string& error);
 bool AppSettingsEqual(const AppSettings& lhs, const AppSettings& rhs);
+std::vector<std::string> DescribeAppSettingsChanges(const AppSettings& old_settings, const AppSettings& new_settings);
 void LogAppSettingsChanges(const AppSettings& old_settings, const AppSettings& new_settings);

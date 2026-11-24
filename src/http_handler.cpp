@@ -23,6 +23,7 @@ constexpr auto kMathCoreRequestTimeout = std::chrono::seconds(61);
 constexpr auto kRequestCompletionPollInterval = std::chrono::milliseconds(500);
 constexpr auto kNoWait = std::chrono::milliseconds::zero();
 constexpr auto kExternalStateRequestClassificationDelay = std::chrono::seconds(3);
+std::filesystem::path g_settings_path;
 
 struct ExternalStateRequestSample {
     std::chrono::steady_clock::time_point time;
@@ -1253,6 +1254,8 @@ void FileRequestHandler::handleRequest(Poco::Net::HTTPServerRequest& request, Po
             HandleNatsLogsList(ostr);
         } else if (uri.find("/natsgetlog") == 0) {
             HandleNatsGetLog(ostr, GetQueryParam(uri, "id"));
+        } else if (uri.find("/changesettings") == 0) {
+            HandleChangeSettings(request, ostr, GetQueryParam(uri, "id"));
         } else {
             ostr << nlohmann::json({{"error", "unknown command"}}).dump();
         }
@@ -1260,6 +1263,69 @@ void FileRequestHandler::handleRequest(Poco::Net::HTTPServerRequest& request, Po
         logger::log_error() << "Unhandled HTTP handler exception: " << e.what() << std::endl;
         ostr << nlohmann::json({{"error", "internal error"}, {"details", e.what()}}).dump();
     }
+}
+
+void FileRequestHandler::HandleChangeSettings(Poco::Net::HTTPServerRequest& request,
+                                              std::ostream& ostr,
+                                              const std::string& instance_id) {
+    std::ostringstream body;
+    body << request.stream().rdbuf();
+    if (body.str().empty()) {
+        ostr << nlohmann::json({{"error", "Message is empty"}}).dump();
+        return;
+    }
+
+    nlohmann::json payload;
+    try {
+        payload = nlohmann::json::parse(body.str());
+    } catch (const std::exception& e) {
+        logger::log_error() << "Invalid JSON in ChangeSettings request: " << e.what() << std::endl;
+        ostr << nlohmann::json({{"error", "Invalid JSON body"}}).dump();
+        return;
+    }
+
+    if (!payload.is_object() || payload.empty()) {
+        ostr << nlohmann::json({{"error", "Expected a non-empty object containing setting names and values"}}).dump();
+        return;
+    }
+    for (const auto& [name, value] : payload.items()) {
+        if (!value.is_string()) {
+            ostr << nlohmann::json({{"error", "Setting value must be a string: " + name}}).dump();
+            return;
+        }
+    }
+
+    if (!instance_id.empty()) {
+        nlohmann::json response = RequestMathCore(
+            nats_manager_, instance_id, "ChangeSettings.Request", payload, "ChangeSettings " + instance_id);
+        response["ID"] = instance_id;
+        ostr << response.dump();
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const AppSettings current = LoadAppSettings(g_settings_path.string());
+    AppSettings updated = current;
+    for (const auto& [name, value_json] : payload.items()) {
+        const std::string value = value_json.get<std::string>();
+        std::string error;
+        if (!ApplyAppSetting(updated, name, value, error)) {
+            ostr << nlohmann::json({{"error", error}}).dump();
+            return;
+        }
+    }
+
+    std::string error;
+    if (!SaveAppSettings(g_settings_path.string(), updated, error)) {
+        logger::log_error() << "ChangeSettings failed: " << error << std::endl;
+        ostr << nlohmann::json({{"error", error}}).dump();
+        return;
+    }
+    auto status = DescribeAppSettingsChanges(current, updated);
+    if (status.empty()) {
+        status.push_back("No settings were changed");
+    }
+    ostr << nlohmann::json({{"Status", status}}).dump();
 }
 
 void FileRequestHandler::HandleStart(Poco::Net::HTTPServerRequest& request, std::ostream& ostr) {
@@ -1617,6 +1683,7 @@ nlohmann::json FileRequestHandler::PackLogFileToJson(const std::filesystem::path
 int ServerApp::main(const std::vector<std::string>&) {
     const std::filesystem::path settings_path =
         std::filesystem::absolute(std::filesystem::path(commandPath())).parent_path() / "settings.ini";
+    g_settings_path = settings_path;
     logger::log() << "Loading settings from " << settings_path.string() << std::endl;
     AppSettings settings = LoadAppSettings(settings_path.string());
     logger::log() << "Effective settings: queue_entry_timeout_sec=" << settings.queue_entry_timeout.count()

@@ -1556,35 +1556,65 @@ void FileRequestHandler::HandleGetQueue(std::ostream& ostr) {
     response["1. " + FormatSystemTime(application_start_time_)] = "nats-connector restart time";
     response["2. Queue"] = nlohmann::json::array();
     response["3. MathCores"] = nlohmann::json::object();
+    response["4. Settings"] = nlohmann::json::object();
 
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    CleanupExpiredQueueEntriesLocked();
-    MarkUnavailableInstancesLocked();
-    std::vector<int> numbers;
-    for (const auto& [number, entry] : queue_entries_) {
-        if (IsTaskInQueue(entry.state)) numbers.push_back(number);
-    }
-    if (numbers.empty()) {
-        response["2. Queue"].push_back("Queue empty");
-    } else {
-        std::sort(numbers.begin(), numbers.end());
-        for (int number : numbers) {
-            const auto& entry = queue_entries_[number];
-            const std::string progress = ExtractProcessingProgress(entry.cached_state);
-            response["2. Queue"].push_back(std::to_string(number) + ": " + entry.task_id +
-                                           ", assigned: " + (entry.instance_id.empty() ? "none" : entry.instance_id) +
-                                           (progress.empty() ? ", state: " + entry.state : ", " + progress));
+    std::vector<std::pair<std::string, bool>> mathcores;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        CleanupExpiredQueueEntriesLocked();
+        MarkUnavailableInstancesLocked();
+        std::vector<int> numbers;
+        for (const auto& [number, entry] : queue_entries_) {
+            if (IsTaskInQueue(entry.state)) numbers.push_back(number);
         }
+        if (numbers.empty()) {
+            response["2. Queue"].push_back("Queue empty");
+        } else {
+            std::sort(numbers.begin(), numbers.end());
+            for (int number : numbers) {
+                const auto& entry = queue_entries_[number];
+                const std::string progress = ExtractProcessingProgress(entry.cached_state);
+                response["2. Queue"].push_back(std::to_string(number) + ": " + entry.task_id + ", assigned: " +
+                                               (entry.instance_id.empty() ? "none" : entry.instance_id) +
+                                               (progress.empty() ? ", state: " + entry.state : ", " + progress));
+            }
+        }
+
+        for (const auto& [id, instance] : instances_) {
+            response["3. MathCores"][id] = {
+                {"1. Restart time", FormatEpochSeconds(instance.started_at)},
+                {"2. State", instance.state},
+                {"3. Current task",
+                 instance.current_task_id.empty() ? nlohmann::json(nullptr) : nlohmann::json(instance.current_task_id)},
+                {"4. Version", instance.version},
+                {"5. Commit hash", instance.commit}};
+            mathcores.emplace_back(id, instance.state != "unavailable");
+        }
+
+        nlohmann::json connector_settings = nlohmann::json::object();
+        for (const auto& [name, value] : GetAppSettingsValues(settings_)) {
+            connector_settings[name] = value;
+        }
+        response["4. Settings"]["1. nats-connector"] = std::move(connector_settings);
     }
 
-    for (const auto& [id, instance] : instances_) {
-        response["3. MathCores"][id] = {
-            {"1. Restart time", FormatEpochSeconds(instance.started_at)},
-            {"2. State", instance.state},
-            {"3. Current task",
-             instance.current_task_id.empty() ? nlohmann::json(nullptr) : nlohmann::json(instance.current_task_id)},
-            {"4. Version", instance.version},
-            {"5. Commit hash", instance.commit}};
+    std::sort(
+        mathcores.begin(), mathcores.end(), [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+    std::vector<std::future<nlohmann::json>> settings_requests;
+    settings_requests.reserve(mathcores.size());
+    for (const auto& [id, available] : mathcores) {
+        if (!available) {
+            settings_requests.push_back(std::async(
+                std::launch::deferred, []() { return nlohmann::json({{"error", "MathCore unavailable"}}); }));
+            continue;
+        }
+        settings_requests.push_back(std::async(std::launch::async, [this, id]() {
+            return RequestMathCore(
+                nats_manager_, id, "ViewSettings.Request", nlohmann::json::object(), "ViewSettings " + id);
+        }));
+    }
+    for (size_t i = 0; i < mathcores.size(); ++i) {
+        response["4. Settings"][std::to_string(i + 2) + ". " + mathcores[i].first] = settings_requests[i].get();
     }
     ostr << response.dump();
 }

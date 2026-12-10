@@ -1,6 +1,7 @@
 #include "nats_manager.h"
 
 #include <chrono>
+#include <memory>
 
 #include "logger.h"
 
@@ -161,6 +162,40 @@ bool NatsManager::Publish(const std::string& subject, const nlohmann::json& mess
         return false;
     }
     return true;
+}
+
+PublishResult NatsManager::PublishWithResponderCheck(const std::string& subject, const nlohmann::json& message) {
+    const std::string payload = message.dump();
+    std::lock_guard<std::mutex> lock(conn_mutex_);
+    if (!conn_ || natsConnection_Status(conn_) != NATS_CONN_STATUS_CONNECTED) {
+        return PublishResult::Failed;
+    }
+
+    natsInbox* inbox = nullptr;
+    if (natsInbox_Create(&inbox) != NATS_OK) {
+        return PublishResult::Failed;
+    }
+    const std::unique_ptr<natsInbox, decltype(&natsInbox_Destroy)> inbox_guard(inbox, natsInbox_Destroy);
+
+    natsSubscription* subscription = nullptr;
+    if (natsConnection_SubscribeSync(&subscription, conn_, inbox) != NATS_OK) {
+        return PublishResult::Failed;
+    }
+    const std::unique_ptr<natsSubscription, decltype(&natsSubscription_Destroy)> subscription_guard(
+        subscription, natsSubscription_Destroy);
+    if (natsConnection_PublishRequest(conn_, subject.c_str(), inbox, payload.data(), payload.size()) != NATS_OK) {
+        return PublishResult::Failed;
+    }
+
+    // The broker sends its no-responders reply before the flush PONG.
+    // A failed flush leaves delivery uncertain, so preserve the normal handoff to avoid sending the job twice.
+    if (natsConnection_FlushTimeout(conn_, 1000) == NATS_OK) {
+        MsgGuard response{nullptr};
+        if (natsSubscription_NextMsg(&response.m, subscription, 0) == NATS_NO_RESPONDERS) {
+            return PublishResult::NoResponders;
+        }
+    }
+    return PublishResult::Published;
 }
 
 bool NatsManager::Subscribe(const std::string& subject,

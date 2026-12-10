@@ -19,7 +19,8 @@ namespace {
 
 constexpr int kFirstQueueNumber = 1;
 constexpr int kFirstMathCoreIndex = 1;
-constexpr auto kMathCoreRequestTimeout = std::chrono::seconds(61);
+constexpr auto kSettingsSnapshotRequestTimeout = std::chrono::seconds(5);
+constexpr auto kSettingsSnapshotRetryInterval = std::chrono::seconds(1);
 constexpr auto kRequestCompletionPollInterval = std::chrono::milliseconds(500);
 constexpr auto kNoWait = std::chrono::milliseconds::zero();
 constexpr auto kExternalStateRequestClassificationDelay = std::chrono::seconds(3);
@@ -129,6 +130,30 @@ bool IsTaskInQueue(const std::string& state) {
     return !IsTerminalState(state) && state != "mathcore unavailable/restarted" && state.rfind("not found on ", 0) != 0;
 }
 
+bool IsOnlineMathCore(const InstanceInfo& instance) {
+    return instance.state != "unavailable" && instance.state != "registering" &&
+           instance.last_heartbeat_epoch_ms > kUnsetEpochTime;
+}
+
+std::optional<bool> AllowsFutureJobs(const MathCoreSettingsCache& cache) {
+    const auto setting = cache.values.find("allow_future_jobs");
+    if (setting == cache.values.end()) {
+        if (cache.loaded) return true;  // Older MathCores always accepted future jobs.
+        return std::nullopt;
+    }
+    if (*setting == "false" || *setting == false) return false;
+    if (*setting == "true" || *setting == true) return true;
+    return std::nullopt;
+}
+
+nlohmann::json ReadCachedMathCoreSettings(const InstanceInfo& instance) {
+    if (instance.state == "unavailable") return {{"error", "MathCore unavailable"}};
+    if (!instance.settings_cache.loaded && instance.settings_cache.values.empty()) {
+        return {{"error", "MathCore settings are being collected"}};
+    }
+    return instance.settings_cache.values;
+}
+
 std::string ExtractProcessingProgress(const nlohmann::json& cached_state) {
     std::string description;
     if (cached_state.contains("state") && cached_state["state"].is_object()) {
@@ -229,6 +254,7 @@ std::chrono::steady_clock::time_point FileRequestHandler::startup_recovery_deadl
 std::unordered_map<int, QueueEntry> FileRequestHandler::queue_entries_;
 std::unordered_map<std::string, int> FileRequestHandler::task_queue_numbers_;
 std::unordered_map<std::string, InstanceInfo> FileRequestHandler::instances_;
+std::uint64_t FileRequestHandler::mathcore_settings_request_generation_ = 0;
 std::vector<LogEntry> FileRequestHandler::logs_index_;
 bool FileRequestHandler::subscriptions_active_ = false;
 std::atomic<bool> FileRequestHandler::stopping_{false};
@@ -562,6 +588,7 @@ void FileRequestHandler::MarkUnavailableInstancesLocked() {
         if (instance.state != "unavailable" && instance.last_heartbeat_epoch_ms > kUnsetEpochTime &&
             instance.last_heartbeat_epoch_ms + ttl_ms < now) {
             instance.state = "unavailable";
+            instance.settings_cache = {};
             instance.unavailable_since_epoch_ms = now;
             logger::log_error() << "MathCore heartbeat failed for " << id << " after "
                                 << settings_.mathcore_instance_ttl.count() << " seconds" << std::endl;
@@ -590,26 +617,27 @@ void FileRequestHandler::MarkUnavailableInstancesLocked() {
     }
 }
 
-std::optional<std::string> FileRequestHandler::FindIdleInstanceLocked() {
-    if (std::chrono::steady_clock::now() < assignment_enabled_at_) {
-        return std::nullopt;
-    }
-    MarkUnavailableInstancesLocked();
-    std::vector<std::string> ids;
-    for (const auto& [id, instance] : instances_) {
-        if (instance.state == "idle") {
-            ids.push_back(id);
-        }
-    }
-    if (ids.empty()) {
-        return std::nullopt;
-    }
-    std::sort(ids.begin(), ids.end());
-    return ids.front();
-}
-
 void FileRequestHandler::DispatchPendingLocked(NatsManager& nats_manager) {
     CleanupExpiredQueueEntriesLocked();
+    MarkUnavailableInstancesLocked();
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now < assignment_enabled_at_) return;
+
+    bool has_online_instance = false;
+    bool all_online_cores_disabled = true;
+    std::vector<std::string> idle_ids;
+    for (const auto& [id, instance] : instances_) {
+        if (!subscriptions_active_ || !IsOnlineMathCore(instance)) continue;
+        has_online_instance = true;
+        const auto allows_future_jobs = AllowsFutureJobs(instance.settings_cache);
+        all_online_cores_disabled = all_online_cores_disabled && allows_future_jobs == false;
+        if (instance.state == "idle" && allows_future_jobs == true) {
+            idle_ids.push_back(id);
+        }
+    }
+    std::sort(idle_ids.begin(), idle_ids.end());
+
     std::vector<int> pending_numbers;
     for (const auto& [number, entry] : queue_entries_) {
         if (entry.state == "pending" && entry.instance_id.empty()) {
@@ -626,29 +654,58 @@ void FileRequestHandler::DispatchPendingLocked(NatsManager& nats_manager) {
     });
 
     bool changed = false;
+    auto idle = idle_ids.begin();
     for (int number : pending_numbers) {
+        if (idle == idle_ids.end()) break;
+
         QueueEntry& entry = queue_entries_.at(number);
-        auto instance_id = FindIdleInstanceLocked();
-        if (!instance_id.has_value()) {
-            break;
-        }
-        nlohmann::json payload = entry.payload;
-        const std::string subject = "MathCore." + *instance_id + ".Start." + entry.task_id;
-        if (nats_manager.Publish(subject, payload)) {
-            entry.instance_id = *instance_id;
-            entry.state = "assigned";
-            entry.restored_after_connector_restart = false;
-            entry.assigned_epoch_ms = NowEpochMilliseconds();
-            auto& instance = instances_[*instance_id];
-            instance.state = "busy";
-            instance.current_task_id = entry.task_id;
-            changed = true;
-            logger::log() << "Dispatched task " << entry.task_id << " to " << *instance_id << std::endl;
-        } else {
+        PublishResult result;
+        const std::string* instance_id;
+        do {
+            instance_id = &*idle++;
+            const std::string subject = "MathCore." + *instance_id + ".Start." + entry.task_id;
+            result = nats_manager.PublishWithResponderCheck(subject, entry.payload);
+        } while (result == PublishResult::NoResponders && idle != idle_ids.end());
+
+        if (result == PublishResult::NoResponders) break;
+        if (result == PublishResult::Failed) {
             logger::log_error() << "Failed to dispatch oldest pending task " << entry.task_id
                                 << "; preserving FIFO order" << std::endl;
             break;
         }
+
+        entry.instance_id = *instance_id;
+        entry.state = "assigned";
+        entry.restored_after_connector_restart = false;
+        entry.assignment_blocked_since.reset();
+        entry.assigned_epoch_ms = NowEpochMilliseconds();
+        auto& instance = instances_.at(*instance_id);
+        instance.state = "busy";
+        instance.current_task_id = entry.task_id;
+        changed = true;
+        logger::log() << "Dispatched task " << entry.task_id << " to " << *instance_id << std::endl;
+    }
+
+    const bool assignment_blocked = has_online_instance && all_online_cores_disabled;
+    for (int number : pending_numbers) {
+        QueueEntry& entry = queue_entries_.at(number);
+        if (entry.state != "pending") continue;
+        if (!assignment_blocked) {
+            entry.assignment_blocked_since.reset();
+            continue;
+        }
+        if (!entry.assignment_blocked_since) entry.assignment_blocked_since = now;
+        if (now - *entry.assignment_blocked_since < settings_.queue_assignment_timeout) continue;
+
+        entry.state = "failed";
+        entry.left_queue_epoch_ms = NowEpochMilliseconds();
+        entry.final_state_collected = true;
+        entry.restored_after_connector_restart = false;
+        entry.cached_state = {
+            {"solutions", nlohmann::json::array()},
+            {"state", GenerateResponse(number, entry.task_id, Status::Error, "Queue assignment timed out")}};
+        changed = true;
+        logger::log() << "Queue assignment timed out for task " << entry.task_id << std::endl;
     }
     if (changed) {
         PersistQueueStateLocked();
@@ -823,6 +880,7 @@ void FileRequestHandler::OnRegisterRequest(NatsManager& nats_manager, const nloh
         // subscriptions yet. The first heartbeat changes this to idle/busy and is
         // the readiness signal used for dispatch.
         instance.state = "registering";
+        instance.settings_cache = {};
         instance.current_task_id.clear();
         instance.started_at = 0;
         instance.last_heartbeat_epoch_ms = NowEpochMilliseconds();
@@ -880,6 +938,7 @@ void FileRequestHandler::OnHeartbeat(NatsManager& nats_manager, const nlohmann::
 
     bool recovered = false;
     bool orphaned_task = false;
+    std::uint64_t settings_generation = 0;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         auto existing = instances_.find(instance_id);
@@ -887,13 +946,17 @@ void FileRequestHandler::OnHeartbeat(NatsManager& nats_manager, const nlohmann::
                     existing->second.state == "registering";
         const std::int64_t previous_started_at = existing == instances_.end() ? 0 : existing->second.started_at;
         const std::int64_t reported_started_at = message.value("started_at", kUnsetEpochTime);
-        const bool restarted = previous_started_at > kUnsetEpochTime && reported_started_at > kUnsetEpochTime &&
-                               previous_started_at != reported_started_at;
 
         InstanceInfo& instance = instances_[instance_id];
+        const auto boot_id = message.find("boot_id");
+        const bool boot_changed = boot_id != message.end() && boot_id->is_string() && !instance.boot_id.empty() &&
+                                *boot_id != instance.boot_id;
+        const bool restarted =
+            boot_changed || (previous_started_at > kUnsetEpochTime && reported_started_at > kUnsetEpochTime &&
+                             previous_started_at != reported_started_at);
         instance.instance_id = instance_id;
-        if (message.contains("boot_id") && message["boot_id"].is_string()) {
-            instance.boot_id = message["boot_id"].get<std::string>();
+        if (boot_id != message.end() && boot_id->is_string()) {
+            instance.boot_id = boot_id->get<std::string>();
         }
         instance.state = message.value("state", "idle");
         instance.current_task_id = message.contains("current_task_id") && !message["current_task_id"].is_null()
@@ -905,6 +968,11 @@ void FileRequestHandler::OnHeartbeat(NatsManager& nats_manager, const nlohmann::
         instance.unavailable_since_epoch_ms = 0;
         instance.version = message.value("version", "");
         instance.commit = message.value("commit", "");
+        if (restarted) instance.settings_cache = {};
+        if (subscriptions_active_ && !instance.settings_cache.loaded && !instance.settings_cache.request_generation) {
+            settings_generation = ++mathcore_settings_request_generation_;
+            instance.settings_cache.request_generation = settings_generation;
+        }
 
         const auto assignment_grace_duration =
             std::max(settings_.mathcore_assignment_grace, settings_.mathcore_instance_ttl) +
@@ -927,12 +995,22 @@ void FileRequestHandler::OnHeartbeat(NatsManager& nats_manager, const nlohmann::
                 orphaned_task = true;
                 logger::log_error() << "MathCore " << instance_id << " no longer owns task " << entry.task_id
                                     << "; marking queue entry unavailable/restarted" << std::endl;
+            } else if (!assignment_grace_elapsed && instance.state == "idle") {
+                // An idle heartbeat can arrive before the worker reports a newly dispatched job.
+                instance.state = "busy";
+                instance.current_task_id.clear();
             }
         }
         if (orphaned_task) PersistQueueStateLocked();
     }
 
-    if (!recovered && !orphaned_task) {
+    if (settings_generation) {
+        StartBackgroundWorker([&nats_manager, instance_id, settings_generation]() {
+            RefreshMathCoreSettings(nats_manager, instance_id, settings_generation);
+        });
+    }
+
+    if (!recovered && !orphaned_task && !settings_generation) {
         return;
     }
 
@@ -944,6 +1022,60 @@ void FileRequestHandler::OnHeartbeat(NatsManager& nats_manager, const nlohmann::
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         DispatchPendingLocked(nats_manager);
+    }
+}
+
+void FileRequestHandler::OnSettingsUpdated(NatsManager& nats_manager,
+                                           const std::string& subject,
+                                           const nlohmann::json& message) {
+    if (!message.is_object() || message.empty()) return;
+    const auto instance_start = subject.find('.') + 1;
+    const auto instance_end = subject.find('.', instance_start);
+    const std::string instance_id = subject.substr(instance_start, instance_end - instance_start);
+
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto instance = instances_.find(instance_id);
+    if (!subscriptions_active_ || instance == instances_.end() || instance->second.state == "unavailable") return;
+
+    instance->second.settings_cache.values.update(message);
+    DispatchPendingLocked(nats_manager);
+}
+
+void FileRequestHandler::RefreshMathCoreSettings(NatsManager& nats_manager,
+                                                 const std::string& instance_id,
+                                                 std::uint64_t generation) {
+    const auto request_obsolete = [&]() {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const auto instance = instances_.find(instance_id);
+        return instance == instances_.end() || instance->second.settings_cache.request_generation != generation;
+    };
+    while (!stopping_.load(std::memory_order_acquire) && !request_obsolete()) {
+        auto response = RequestMathCore(nats_manager,
+                                        instance_id,
+                                        "ViewSettings.Request",
+                                        nlohmann::json::object(),
+                                        "ViewSettings " + instance_id,
+                                        request_obsolete,
+                                        kSettingsSnapshotRequestTimeout);
+        if (response.is_object() && !response.contains("error")) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            const auto instance = instances_.find(instance_id);
+            if (instance == instances_.end() || instance->second.settings_cache.request_generation != generation)
+                return;
+
+            auto& cache = instance->second.settings_cache;
+            // Updates received during the initial fetch take precedence over the snapshot.
+            response.update(cache.values);
+            cache.values = std::move(response);
+            cache.loaded = true;
+            cache.request_generation = 0;
+            DispatchPendingLocked(nats_manager);
+            return;
+        }
+
+        std::unique_lock<std::mutex> lock(workers_mutex_);
+        workers_cv_.wait_for(
+            lock, kSettingsSnapshotRetryInterval, []() { return stopping_.load(std::memory_order_acquire); });
     }
 }
 
@@ -1057,7 +1189,8 @@ nlohmann::json FileRequestHandler::RequestMathCore(NatsManager& nats_manager,
                                                    const std::string& subject_suffix,
                                                    nlohmann::json payload,
                                                    const std::string& request_name,
-                                                   std::function<bool()> cancel_requested) {
+                                                   std::function<bool()> cancel_requested,
+                                                   std::chrono::seconds timeout) {
     const std::string request_id = GenerateRequestId();
     const std::string response_subject = "MathCore.Response." + request_id;
     payload["request_id"] = request_id;
@@ -1081,14 +1214,15 @@ nlohmann::json FileRequestHandler::RequestMathCore(NatsManager& nats_manager,
         return {{"error", "Failed to publish MathCore request"}};
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + kMathCoreRequestTimeout;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (!stopping_.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
         if (cancel_requested && cancel_requested()) {
             done->store(true);
             nats_manager.Unsubscribe(response_subject);
             return {{"error", "Request cancelled because task or MathCore is no longer active"}};
         }
-        if (future.wait_for(kRequestCompletionPollInterval) == std::future_status::ready) {
+        if (future.wait_until(std::min(deadline, std::chrono::steady_clock::now() + kRequestCompletionPollInterval)) ==
+            std::future_status::ready) {
             nlohmann::json response = future.get();
             nats_manager.Unsubscribe(response_subject);
             return response;
@@ -1186,10 +1320,15 @@ bool FileRequestHandler::StartMathCoreSubscriptions(NatsManager& nats_manager) {
     ok = nats_manager.Subscribe("MathCore.*.Logs.Updated", [](const std::string&, const nlohmann::json& message) {
         FileRequestHandler::OnLogsUpdated(message);
     }) && ok;
+    ok = nats_manager.Subscribe("MathCore.*.Settings.Updated",
+                                [&nats_manager](const std::string& subject, const nlohmann::json& message) {
+                                    FileRequestHandler::OnSettingsUpdated(nats_manager, subject, message);
+                                }) &&
+         ok;
     subscriptions_active_ = ok;
     if (ok && !health_monitor_scheduled_) {
         health_monitor_scheduled_ = true;
-        StartBackgroundWorker([]() {
+        StartBackgroundWorker([&nats_manager]() {
             while (!FileRequestHandler::stopping_.load(std::memory_order_acquire)) {
                 std::chrono::seconds interval;
                 {
@@ -1206,7 +1345,7 @@ bool FileRequestHandler::StartMathCoreSubscriptions(NatsManager& nats_manager) {
 
                 FlushInactiveExternalStateRequestLogs();
                 std::lock_guard<std::mutex> state_lock(FileRequestHandler::state_mutex_);
-                FileRequestHandler::MarkUnavailableInstancesLocked();
+                FileRequestHandler::DispatchPendingLocked(nats_manager);
                 FileRequestHandler::DiscardUnrecoverableRestoredEntriesLocked();
             }
         });
@@ -1249,6 +1388,8 @@ bool FileRequestHandler::StartMathCoreSubscriptions(NatsManager& nats_manager) {
 void FileRequestHandler::ResetMathCoreSubscriptions() {
     std::lock_guard<std::mutex> lock(state_mutex_);
     subscriptions_active_ = false;
+    for (auto& [_, instance] : instances_) instance.settings_cache = {};
+    for (auto& [_, entry] : queue_entries_) entry.assignment_blocked_since.reset();
 }
 
 void FileRequestHandler::handleRequest(Poco::Net::HTTPServerRequest& request, Poco::Net::HTTPServerResponse& response) {
@@ -1380,11 +1521,13 @@ void FileRequestHandler::HandleChangeSettings(Poco::Net::HTTPServerRequest& requ
 
 void FileRequestHandler::HandleViewSettings(std::ostream& ostr, const std::string& instance_id) {
     if (!instance_id.empty()) {
-        nlohmann::json response = RequestMathCore(nats_manager_,
-                                                  instance_id,
-                                                  "ViewSettings.Request",
-                                                  nlohmann::json::object(),
-                                                  "ViewSettings " + instance_id);
+        nlohmann::json response;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            const auto instance = instances_.find(instance_id);
+            response = instance == instances_.end() ? nlohmann::json({{"error", "MathCore unavailable"}})
+                                                    : ReadCachedMathCoreSettings(instance->second);
+        }
         ostr << nlohmann::json({{"ID", instance_id}, {"Settings", response}}).dump();
         return;
     }
@@ -1606,7 +1749,7 @@ void FileRequestHandler::HandleGetQueue(std::ostream& ostr) {
     response["3. MathCores"] = nlohmann::json::object();
     response["4. Settings"] = nlohmann::json::object();
 
-    std::vector<std::pair<std::string, bool>> mathcores;
+    std::vector<std::pair<std::string, nlohmann::json>> mathcore_settings;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         CleanupExpiredQueueEntriesLocked();
@@ -1636,7 +1779,7 @@ void FileRequestHandler::HandleGetQueue(std::ostream& ostr) {
                  instance.current_task_id.empty() ? nlohmann::json(nullptr) : nlohmann::json(instance.current_task_id)},
                 {"4. Version", instance.version},
                 {"5. Commit hash", instance.commit}};
-            mathcores.emplace_back(id, instance.state != "unavailable");
+            mathcore_settings.emplace_back(id, ReadCachedMathCoreSettings(instance));
         }
 
         nlohmann::json connector_settings = nlohmann::json::object();
@@ -1646,23 +1789,12 @@ void FileRequestHandler::HandleGetQueue(std::ostream& ostr) {
         response["4. Settings"]["1. nats-connector"] = std::move(connector_settings);
     }
 
-    std::sort(
-        mathcores.begin(), mathcores.end(), [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
-    std::vector<std::future<nlohmann::json>> settings_requests;
-    settings_requests.reserve(mathcores.size());
-    for (const auto& [id, available] : mathcores) {
-        if (!available) {
-            settings_requests.push_back(std::async(
-                std::launch::deferred, []() { return nlohmann::json({{"error", "MathCore unavailable"}}); }));
-            continue;
-        }
-        settings_requests.push_back(std::async(std::launch::async, [this, id]() {
-            return RequestMathCore(
-                nats_manager_, id, "ViewSettings.Request", nlohmann::json::object(), "ViewSettings " + id);
-        }));
-    }
-    for (size_t i = 0; i < mathcores.size(); ++i) {
-        response["4. Settings"][std::to_string(i + 2) + ". " + mathcores[i].first] = settings_requests[i].get();
+    std::sort(mathcore_settings.begin(), mathcore_settings.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.first < rhs.first;
+    });
+    for (size_t i = 0; i < mathcore_settings.size(); ++i) {
+        auto& [id, values] = mathcore_settings[i];
+        response["4. Settings"][std::to_string(i + 2) + ". " + id] = std::move(values);
     }
     ostr << response.dump();
 }
@@ -1788,6 +1920,7 @@ int ServerApp::main(const std::vector<std::string>&) {
     logger::log() << "Loading settings from " << settings_path.string() << std::endl;
     AppSettings settings = LoadAppSettings(settings_path.string());
     logger::log() << "Effective settings: queue_entry_timeout_sec=" << settings.queue_entry_timeout.count()
+                  << ", queue_assignment_timeout_sec=" << settings.queue_assignment_timeout.count()
                   << ", mathcore_state_poll_interval_sec=" << settings.mathcore_state_poll_interval.count()
                   << ", mathcore_cancellation_grace_sec=" << settings.mathcore_cancellation_grace.count()
                   << ", mathcore_instance_ttl_sec=" << settings.mathcore_instance_ttl.count()

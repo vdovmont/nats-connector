@@ -47,6 +47,13 @@ struct QueueEntry {
     nlohmann::json cached_state = nlohmann::json::object();
     bool final_state_collected = false;
     bool restored_after_connector_restart = false;
+    std::optional<std::chrono::steady_clock::time_point> assignment_blocked_since;
+};
+
+struct MathCoreSettingsCache {
+    nlohmann::json values = nlohmann::json::object();
+    bool loaded = false;
+    std::uint64_t request_generation = 0;
 };
 
 struct InstanceInfo {
@@ -59,6 +66,7 @@ struct InstanceInfo {
     std::int64_t unavailable_since_epoch_ms = kUnsetEpochTime;
     std::string version;
     std::string commit;
+    MathCoreSettingsCache settings_cache;
 };
 
 struct LogEntry {
@@ -102,7 +110,6 @@ class FileRequestHandler : public Poco::Net::HTTPRequestHandler {
     static void RemoveQueueEntryLocked(const std::string& task_id);
 
     static void MarkUnavailableInstancesLocked();
-    static std::optional<std::string> FindIdleInstanceLocked();
     static void DispatchPendingLocked(NatsManager& nats_manager);
     static void PollTaskStates(NatsManager& nats_manager);
 
@@ -111,13 +118,18 @@ class FileRequestHandler : public Poco::Net::HTTPRequestHandler {
     static void OnShutdown(NatsManager& nats_manager, const nlohmann::json& message);
     static void OnTaskEvent(NatsManager& nats_manager, const std::string& subject, const nlohmann::json& message);
     static void OnLogsUpdated(const nlohmann::json& message);
+    static void OnSettingsUpdated(NatsManager& nats_manager, const std::string& subject, const nlohmann::json& message);
+    static void RefreshMathCoreSettings(NatsManager& nats_manager,
+                                        const std::string& instance_id,
+                                        std::uint64_t generation);
     static void RefreshLogsList(NatsManager& nats_manager, const std::string& instance_id);
     static nlohmann::json RequestMathCore(NatsManager& nats_manager,
                                           const std::string& instance_id,
                                           const std::string& subject_suffix,
                                           nlohmann::json payload,
                                           const std::string& request_name,
-                                          std::function<bool()> cancel_requested = {});
+                                          std::function<bool()> cancel_requested = {},
+                                          std::chrono::seconds timeout = std::chrono::seconds(61));
 
     static std::string GetQueryParam(const std::string& uri, const std::string& key);
     static int ParseQueryNumber(const std::string& uri);
@@ -152,6 +164,7 @@ class FileRequestHandler : public Poco::Net::HTTPRequestHandler {
     static std::unordered_map<int, QueueEntry> queue_entries_;
     static std::unordered_map<std::string, int> task_queue_numbers_;
     static std::unordered_map<std::string, InstanceInfo> instances_;
+    static std::uint64_t mathcore_settings_request_generation_;
     static std::vector<LogEntry> logs_index_;
     static bool subscriptions_active_;
     static std::atomic<bool> stopping_;

@@ -35,6 +35,7 @@ constexpr std::array kStringSettingDescriptors{
 constexpr std::array kDurationSettingDescriptors{
     DurationSettingDescriptor{"nats_reconnect_interval_sec", &AppSettings::nats_reconnect_interval, 1},
     DurationSettingDescriptor{"queue_entry_timeout_sec", &AppSettings::queue_entry_timeout, 1},
+    DurationSettingDescriptor{"queue_assignment_timeout_sec", &AppSettings::queue_assignment_timeout, 1},
     DurationSettingDescriptor{"mathcore_state_poll_interval_sec", &AppSettings::mathcore_state_poll_interval, 1},
     DurationSettingDescriptor{"mathcore_cancellation_grace_sec", &AppSettings::mathcore_cancellation_grace, 1},
     DurationSettingDescriptor{"mathcore_instance_ttl_sec", &AppSettings::mathcore_instance_ttl, 1},

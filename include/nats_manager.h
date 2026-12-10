@@ -21,6 +21,12 @@ struct MsgGuard {
     }
 };
 
+enum class PublishResult {
+    Published,
+    NoResponders,
+    Failed
+};
+
 class NatsManager {
   public:
     NatsManager();
@@ -36,6 +42,7 @@ class NatsManager {
     void UpdateReconnectSettings(const std::string& server_url, std::chrono::seconds reconnect_interval);
     void StopReconnectLoop();
     bool Publish(const std::string& subject, const nlohmann::json& message);
+    PublishResult PublishWithResponderCheck(const std::string& subject, const nlohmann::json& message);
     bool Subscribe(const std::string& subject,
                    std::function<void(const std::string& subject, const nlohmann::json& message)> handler);
     bool Unsubscribe(const std::string& subject);

@@ -1772,14 +1772,16 @@ void FileRequestHandler::HandleGetQueue(std::ostream& ostr) {
         }
 
         for (const auto& [id, instance] : instances_) {
+            auto cached_settings = ReadCachedMathCoreSettings(instance);
             response["3. MathCores"][id] = {
                 {"1. Restart time", FormatEpochSeconds(instance.started_at)},
-                {"2. State", instance.state},
-                {"3. Current task",
+                {"2. allow_future_jobs", cached_settings.value("allow_future_jobs", nlohmann::json(nullptr))},
+                {"3. State", instance.state},
+                {"4. Current task",
                  instance.current_task_id.empty() ? nlohmann::json(nullptr) : nlohmann::json(instance.current_task_id)},
-                {"4. Version", instance.version},
-                {"5. Commit hash", instance.commit}};
-            mathcore_settings.emplace_back(id, ReadCachedMathCoreSettings(instance));
+                {"5. Version", instance.version},
+                {"6. Commit hash", instance.commit}};
+            mathcore_settings.emplace_back(id, std::move(cached_settings));
         }
 
         nlohmann::json connector_settings = nlohmann::json::object();
